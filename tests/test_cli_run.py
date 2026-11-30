@@ -124,12 +124,13 @@ def test_run_refuses_a_shared_state_owner_with_a_different_runtime(xdg, make_wat
     other_env = {**os.environ, "XDG_RUNTIME_DIR": str(tmp_path / "other-runtime")}
     try:
         assert wait_for(xdg.status_file.exists)
+        owner_pid = json.loads(xdg.runtime_service_owner.read_text(encoding="utf-8"))["pid"]
         result = subprocess.run([*WATCHGLASS, "run"], env=other_env, capture_output=True, text=True, timeout=5)
         assert result.returncode == 1 and "already running" in result.stderr
         result = subprocess.run([*WATCHGLASS, "status", "--json"], env=other_env, capture_output=True, text=True,
                                 check=True, timeout=20)
         service = json.loads(result.stdout)["service"]
-        assert service["running"] and service["pid"] == owner.pid and service["host"] == socket.gethostname()
+        assert service["running"] and service["pid"] == owner_pid and service["host"] == socket.gethostname()
         result = subprocess.run([*WATCHGLASS, "status"], env=other_env, capture_output=True, text=True,
                                 check=True, timeout=20)
         assert socket.gethostname() in result.stdout
@@ -150,7 +151,8 @@ def test_run_refuses_a_shared_state_owner_with_a_different_runtime(xdg, make_wat
             owner.kill()
             owner.wait(timeout=10)
     records = [json.loads(line) for line in xdg.log_file.read_text().splitlines()]
-    assert next(record for record in records if record["event"] == "service.start")["host"] == socket.gethostname()
+    start_record = next(record for record in records if record["event"] == "service.start")
+    assert start_record["pid"] == owner_pid and start_record["host"] == socket.gethostname()
 
 
 
