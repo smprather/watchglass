@@ -22,6 +22,7 @@ Only **top-level `def` statements** count as hooks. A hook that is imported (`fr
 | `(True, payload)` / `(False, payload)` | the answer, plus a payload for the actions |
 | `None`, or `(None, payload)` | `unknown`: the check ran fine but cannot tell right now |
 | `raise watchglass.Unknown("reason")` | `unknown`, with the reason in the log |
+| `raise watchglass.PermanentFailure("reason")` | `error`, taking the watch offline until `watchglass enable NAME` |
 | anything else (a list, a string, a number) | `error` |
 | any other exception | `error`, with the traceback in the log |
 
@@ -30,6 +31,9 @@ The payload must be JSON-serializable and at most 1 MiB once encoded. `pathlib.P
 ## Actions
 
 An action succeeds when it returns and fails when it raises. Its return value is ignored. `ctx.run` raises `watchglass.CommandFailed` for a nonzero exit, so a failed command fails the action unless you catch it.
+
+Raise `watchglass.PermanentFailure("reason")` from a check or action to park the watch immediately and skip
+automatic retries. See `watchglass docs failures` for how to resume polling.
 
 ## Alerts
 

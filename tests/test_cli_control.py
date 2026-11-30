@@ -158,3 +158,19 @@ def test_enable_acknowledges_alerts_too(xdg, make_watch):
     assert result.exit_code == 0, result.output
     assert "a: acknowledged 1 alert" in result.output
     assert read_alerts(xdg, "a") == []
+
+
+def test_rename_refuses_a_watch_locked_from_another_runtime(xdg, make_watch, monkeypatch, tmp_path):
+    make_watch("a", config='[hooks]\ncheck = ["true"]\n')
+    with hold_lock(xdg.watch_lock("a")):
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "other-runtime"))
+        result = run("rename", "a", "b")
+    assert result.exit_code == 1 and "being polled" in result.output
+
+
+def test_rename_refuses_a_legacy_runtime_watch_lock(xdg, make_watch):
+    make_watch("a", config='[hooks]\ncheck = ["true"]\n')
+    ensure_private_dir(xdg.runtime)
+    with hold_lock(xdg.runtime / "locks" / "a.lock"):
+        result = run("rename", "a", "b")
+    assert result.exit_code == 1 and "being polled" in result.output

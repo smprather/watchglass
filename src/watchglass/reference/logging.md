@@ -10,7 +10,8 @@ Every record has `ts` (local time, RFC 3339 with offset), `level` (`DEBUG`, `INF
 
 | Event | Fields |
 |---|---|
-| `service.start` / `service.stop` | `version`, `config`, `watch_dirs`, `only` |
+| `service.start` | `host`, `version`, `config`, `watch_dirs`, `only` |
+| `service.stop` | Service stopped. |
 | `config.loaded` / `config.error` | `path`; `error` (with file and line); `watch` and `running_previous` for a watch's config |
 | `watch.added` / `watch.changed` / `watch.removed` | `watch` |
 | `poll.start` | `condition`, `faked`, `dry_run`, `trial`, `events` (how many observer events the poll got) |

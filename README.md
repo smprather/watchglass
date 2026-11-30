@@ -20,7 +20,11 @@ watchglass poll hello --dry-run
 watchglass install              # start the service at login (systemd user service / Windows logon task)
 ```
 
-Supported: Linux with systemd, and Windows 10/11 (Task Scheduler; hooks in PowerShell, Python or any program).
+On Linux without a systemd user session, use `watchglass start` to run in the background,
+`watchglass restart` after upgrading, and `watchglass stop` to shut down. The start and restart
+commands wait for the service to report ready.
+
+Watchglass also supports Windows 10/11 with Task Scheduler and hooks in PowerShell, Python or any program.
 On Windows, `watchglass new <name> --template powershell` starts a PowerShell watch, and `watchglass stop` stops the service.
 
 ## Upgrading from keepwatch

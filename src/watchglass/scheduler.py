@@ -12,7 +12,7 @@ from typing import Any
 
 from watchglass.alertstore import alert_key, alert_summary, read_alerts
 from watchglass.config import WatchConfig
-from watchglass.locks import hold_lock
+from watchglass.locks import hold_state_locks
 from watchglass.logstore import Sink, make_record
 from watchglass.observers import EventQueue, Observer, build_observer, stop_all
 from watchglass.offline import OfflineMarker, clear_offline, iso_time, read_offline, write_offline
@@ -37,6 +37,7 @@ class LastPoll:
     failed: bool
     trial: bool
     results: list[dict[str, Any]]
+    permanent_failure: str | None = None
 
 
 def _failure_summary(report: PollReport) -> str:
@@ -123,7 +124,7 @@ class WatchRunner:
 
         Safe to call from another thread. A poke overrides the interval, the failure backoff and an ordinary
         offline marker (the forced poll is a trial), but never `enabled = false`, a user's disable or a
-        permanent rejection: polling those again cannot succeed, and repeating a rejected login is damage.
+        permanent failure.
         """
         if not self._config.enabled:
             return "disabled (enabled = false)"
@@ -202,7 +203,7 @@ class WatchRunner:
             found = self._observer_rejection()
             if found is not None:
                 # An observer's rejected credential is as permanent as a hook's: no restart, no trial polls.
-                self._park(self._clock(), found[0], found[1])
+                self._park(self._clock(), found[1], rejection=found[0])
         key = self._observers_wanted()
         if key == self._observer_key:
             return
@@ -301,21 +302,30 @@ class WatchRunner:
         """This watch's next trial-poll wait (see `trial_delay`)."""
         return trial_delay(float(config.retry_after or 0.0), config.retry_base, self.state.failures)
 
-    def _park(self, finished: float, rejection: str | None, last_failure: str | None) -> None:
-        """Write offline.json and say why: an ordinary failure limit, or a permanent rejection (no trial polls)."""
-        if rejection is None:
-            reason = f"{self.state.failures} consecutive failed polls"
-        else:
+    def _park(
+        self,
+        finished: float,
+        last_failure: str,
+        *,
+        rejection: str | None = None,
+        permanent_failure: str | None = None,
+    ) -> None:
+        """Write offline.json and log why the watch is offline."""
+        if permanent_failure is not None:
+            reason = f"{permanent_failure} (fix it, then run watchglass enable {self.name})"
+        elif rejection is not None:
             fix = {
                 AUTHENTICATION_FAILED: "fix the credential",
                 HOST_KEY_FAILED: "fix known_hosts",
             }.get(rejection, "fix it")
             reason = f"{rejection}; {fix}, then: watchglass enable {self.name}"
+        else:
+            reason = f"{self.state.failures} consecutive failed polls"
         marker = OfflineMarker(
             reason=reason,
             since=iso_time(finished),
             last_failure=last_failure,
-            permanent=rejection is not None,
+            permanent=permanent_failure is not None or rejection is not None,
         )
         write_offline(self._paths, self.name, marker)
         self.offline = marker
@@ -332,7 +342,8 @@ class WatchRunner:
                 last_failure=marker.last_failure,
             )
         )
-        self._alert("offline", self.name, f"{marker.reason}; last: {marker.last_failure}")
+        if not self._stop.is_set():
+            self._alert("offline", self.name, f"{marker.reason}; last: {marker.last_failure}")
 
     def poll_once(self, now: float) -> PollReport | None:
         """Poll if due (a trial poll when offline with retry_after). Returns None when not due."""
@@ -346,7 +357,7 @@ class WatchRunner:
             self._wake_requested = False
             self._poke = False
             mark, events = self.events.pending()
-        with hold_lock(self._paths.watch_lock(self.name)):
+        with hold_state_locks(self._paths.runtime_watch_lock(self.name), self._paths.watch_lock(self.name)):
             # Checked under the lock: `watchglass rename` moves the directory while holding it.
             if not config.watch_dir.is_dir():
                 return None
@@ -354,7 +365,6 @@ class WatchRunner:
             if trial:
                 self.last_trial = now
             report = self._engine.poll(config, self.state, trial=trial, events=events, on_hook=self._record_in_flight)
-        self._refresh_alerts()  # a hook may have recorded an alert with ctx.alert during this poll
         self.state = report.after
         if not report.failed and report.outcome in ANSWERS:
             with self._lock:
@@ -369,7 +379,17 @@ class WatchRunner:
             failed=report.failed,
             trial=trial,
             results=[{"hook": r.hook, "status": r.status, "reason": r.reason} for r in report.results],
+            permanent_failure=report.permanent_failure,
         )
+        if report.permanent_failure is not None:
+            # A completed permanent failure must survive shutdown, even if an alert command would delay it.
+            current = read_offline(self._paths, self.name)
+            if current is None or not current.by_user:
+                self._park(finished, _failure_summary(report), permanent_failure=report.permanent_failure)
+            if not self._stop.is_set():
+                self._refresh_alerts()
+            return report
+        self._refresh_alerts()
         if self._stop.is_set():
             return report
         current = read_offline(self._paths, self.name)
@@ -378,6 +398,10 @@ class WatchRunner:
             # _refresh_offline picks it up.
             self.next_due = finished + next_delay(config.interval, self.state.failures)
             return report
+        rejection = report.permanent_reason
+        if rejection is not None and should_park_for_rejection(self.state.rejections, config.max_auth_failures):
+            self._park(finished, _failure_summary(report), rejection=rejection)
+            return report
         if trial:
             if not report.failed and report.outcome in ANSWERS:
                 clear_offline(self._paths, self.name)
@@ -385,18 +409,9 @@ class WatchRunner:
                 self.last_trial = None
                 self.next_due = finished + config.interval
                 self._went_online("trial poll succeeded")
-            elif report.permanent_reason is not None and should_park_for_rejection(
-                self.state.rejections, config.max_auth_failures
-            ):
-                # A trial poll discovered the credential is rejected: upgrade the marker so no further trial
-                # poll runs (retrying cannot succeed, and each attempt is the damage).
-                self._park(finished, report.permanent_reason, _failure_summary(report))
             return report
-        rejection = report.permanent_reason if report.failed else None
-        if rejection is not None and should_park_for_rejection(self.state.rejections, config.max_auth_failures):
-            self._park(finished, rejection, _failure_summary(report))
-        elif report.failed and should_go_offline(self.state.failures, config.max_failures):
-            self._park(finished, None, _failure_summary(report))
+        if report.failed and should_go_offline(self.state.failures, config.max_failures):
+            self._park(finished, _failure_summary(report))
         self.next_due = finished + next_delay(config.interval, self.state.failures)
         return report
 

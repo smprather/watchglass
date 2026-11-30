@@ -78,6 +78,7 @@ class HookResult:
     duration: float = 0.0
     messages: list[dict[str, Any]] = field(default_factory=list)
     hooks: list[str] | None = None
+    permanent_failure: str | None = None
 
     @property
     def succeeded(self) -> bool:
@@ -687,10 +688,12 @@ class Runner:
             )
         status = result.get("status")
         permanent = result.get("permanent_reason")
+        permanent_failure = result.get("permanent_failure")
         details: dict[str, Any] = {
             "reason": result.get("reason"),
             "exception": result.get("exception"),
             "permanent_reason": permanent if isinstance(permanent, str) else None,
+            "permanent_failure": permanent_failure if isinstance(permanent_failure, str) else None,
         }
         if call.mode == "describe":
             return HookResult(status="ok" if status == "ok" else "error", hooks=result.get("hooks"), **details, **common)

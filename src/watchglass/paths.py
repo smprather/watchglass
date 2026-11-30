@@ -52,7 +52,16 @@ class Paths:
 
     @property
     def service_lock(self) -> Path:
+        """Identify the service that reads this runtime directory, including older releases."""
         return self.runtime / "service.lock"
+
+    @property
+    def shared_service_lock(self) -> Path:
+        return self.state_home / "service.lock"
+
+    @property
+    def runtime_service_owner(self) -> Path:
+        return self.runtime / "service-owner.json"
 
     @property
     def stop_request(self) -> Path:
@@ -78,6 +87,9 @@ class Paths:
         return self.watch_state_dir(watch) / "alerts.json"
 
     def watch_lock(self, watch: str) -> Path:
+        return self.state_home / "locks" / f"{watch}.lock"
+
+    def runtime_watch_lock(self, watch: str) -> Path:
         return self.runtime / "locks" / f"{watch}.lock"
 
     def process_dir(self, pid: int) -> Path:

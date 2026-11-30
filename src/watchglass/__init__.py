@@ -11,6 +11,7 @@ from watchglass.ctx import (  # noqa: E402
     Ledger,
     LedgerCorrupt,
     LedgerReadOnly,
+    PermanentFailure,
     Unknown,
 )
 from watchglass.transfer import TransferFailed  # noqa: E402
@@ -24,6 +25,7 @@ __all__ = [
     "Ledger",
     "LedgerCorrupt",
     "LedgerReadOnly",
+    "PermanentFailure",
     "TransferFailed",
     "Unknown",
     "__version__",

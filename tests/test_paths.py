@@ -48,9 +48,10 @@ def test_derived_paths():
     assert paths.log_file == Path("/s/logs/watchglass.jsonl")
     assert paths.status_file == Path("/s/status.json")
     assert paths.service_lock == Path("/r/service.lock")
+    assert paths.shared_service_lock == Path("/s/service.lock")
     assert paths.watch_data_dir("w") == Path("/s/watches/w/data")
     assert paths.offline_file("w") == Path("/s/watches/w/offline.json")
-    assert paths.watch_lock("w") == Path("/r/locks/w.lock")
+    assert paths.watch_lock("w") == Path("/s/locks/w.lock")
     assert paths.run_dir(42, "w") == Path("/r/42/w")
 
 

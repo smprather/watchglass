@@ -17,6 +17,28 @@ min(max(interval, 60s) * 2^(k-1), max(interval, 1h))
 
 With the default `max_failures = 5` the waits are 1m, 2m, 4m and 8m, so a watch goes offline after about 15 minutes of continuous failure whatever its interval. The slow retry keeps a failing `scp` from producing a burst of failed ssh logins, which tools like fail2ban punish with an IP ban. Spacing is not enough when the credential itself is wrong, though: that case is handled before the backoff (see *Rejected credentials and host keys* below).
 
+## Permanent failures from Python hooks
+
+Raise `watchglass.PermanentFailure` when the watch needs an operator to intervene before the next poll.
+For example, an action may need to stop after detecting a broken installer bundle:
+
+```python
+from watchglass import PermanentFailure
+
+def on_true(ctx):
+    if ctx.payload["actual_sha256"] != ctx.payload["expected_sha256"]:
+        raise PermanentFailure("installer bundle checksum mismatch")
+```
+
+The service takes the watch offline after that one failed poll, regardless of `max_failures` or
+`max_auth_failures`. It records the reason in `offline.json` and runs `alert_command` if configured.
+The watch stays offline across service restarts and skips automatic trials (`retry_after`) and pokes.
+After fixing the problem, run `watchglass enable NAME` to resume polling. Manual `watchglass poll`
+reports the failure without changing the service's schedule or offline marker.
+
+If the action can quarantine an item and continue processing the queue, record the problem with `ctx.alert`
+and return successfully. See *Alerts without going offline* below.
+
 ## Rejected credentials and host keys
 
 Some failures are permanent. Retrying asks the same server the same question and gets the same no, while every

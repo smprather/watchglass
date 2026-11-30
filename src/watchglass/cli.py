@@ -8,9 +8,11 @@ color and no box-drawing characters.
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -51,25 +53,41 @@ from watchglass.control import (
 )
 from watchglass.ctx import CommandFailed
 from watchglass.durations import DurationError, parse_duration
-from watchglass.locks import LockBusy, hold_lock
+from watchglass.locks import LockBusy, hold_state_locks
 from watchglass.logquery import LogFilter, follow_log, parse_when, select_records
 from watchglass.logstore import LogWriter, QueueSink, fan_out, level_filter, make_record
 from watchglass.observers import build_observer, stop_all
 from watchglass.offline import iso_time, read_offline
 from watchglass.output import NORMAL, VERBOSE, ConsolePrinter, make_console, plain_output, use_utf8_output
-from watchglass.paths import PathError, Paths, ensure_private_dir, remove_stale_process_dirs, resolve_paths
+from watchglass.paths import (
+    PathError,
+    Paths,
+    ensure_private_dir,
+    remove_stale_process_dirs,
+    resolve_paths,
+    write_json_atomic,
+)
 from watchglass.pollengine import Fake, PollEngine, PollReport, parse_fakes
 from watchglass.reference import UnknownTopic, render_all, render_topic, topic_index
-from watchglass.runner import Runner
+from watchglass.runner import DRAIN_GRACE, KILL_GRACE, Runner
 from watchglass.service import Service
 from watchglass.state import initial_state
-from watchglass.statusview import collect_status, format_status, service_running
+from watchglass.statusview import (
+    collect_status,
+    format_status,
+    local_service_problem,
+    local_service_running,
+    read_runtime_service_owner,
+    read_service_status,
+    read_status,
+    service_running,
+)
 from watchglass.templates import AGENTS_MD, CLAUDE_MD, GLOBAL_CONFIG, TEMPLATES, render
 from watchglass.validation import validate_watches
 
 COMMAND_GROUPS = {
     "watchglass": [
-        {"name": "Run", "commands": ["run", "stop"]},
+        {"name": "Run", "commands": ["run", "start", "restart", "stop"]},
         {"name": "Develop", "commands": ["new", "validate", "poll", "observe"]},
         {"name": "Inspect", "commands": ["status", "logs", "tui"]},
         {"name": "Control", "commands": ["enable", "disable", "poke", "ack", "rename"]},
@@ -102,6 +120,7 @@ def help_config(plain: bool) -> click.RichHelpConfiguration:
 class App:
     paths: Paths
     config_path: Path
+    config_explicit: bool = False
 
     def load_global(self) -> GlobalConfig:
         return load_global_config(self.config_path, self.paths)
@@ -189,7 +208,7 @@ def cli(ctx: click.Context, config_path: Path | None) -> None:
     except PathError as exc:
         _fail(str(exc))
     _LOG_FILE = paths.log_file
-    ctx.obj = App(paths=paths, config_path=config_path or paths.config_file)
+    ctx.obj = App(paths=paths, config_path=config_path or paths.config_file, config_explicit=config_path is not None)
 
 
 @cli.command()
@@ -293,7 +312,7 @@ def poll(
         def waiting() -> None:
             make_console(stderr=True).print(f"{name} is being polled by another watchglass process; waiting…")
 
-        with hold_lock(app.paths.watch_lock(watch.name), on_wait=waiting):
+        with hold_state_locks(app.paths.runtime_watch_lock(watch.name), app.paths.watch_lock(watch.name), on_wait=waiting):
             for outcome in fakes or [None]:
                 fake = None if outcome is None else Fake(outcome, payload)
                 report = engine.poll(watch, state, fake=fake, dry_run=dry_run, events=events)
@@ -415,6 +434,19 @@ def validate(app: App, names: tuple[str, ...], as_json: bool) -> None:
     raise SystemExit(0 if ok else 1)
 
 
+def _load_service_config(app: App, only: tuple[str, ...]) -> tuple[GlobalConfig, Discovery]:
+    try:
+        config = app.load_global()
+        discovery = discover_watches(config)
+    except ConfigError as exc:
+        _fail("\n".join(str(problem) for problem in exc.problems))
+    unknown = sorted(name for name in only if name not in discovery.watches)
+    if unknown:
+        _fail(f"no watch named {', '.join(repr(name) for name in unknown)}; "
+              f"known watches: {', '.join(sorted(discovery.watches)) or 'none'}")
+    return config, discovery
+
+
 @cli.command(name="run")
 @click.option("--watch", "only", multiple=True, metavar="NAME", help="Run only this watch (repeatable). For development.")
 @click.option("-v", "--verbose", is_flag=True, help="Print every record, including captured output.")
@@ -424,7 +456,7 @@ def run_service(app: App, only: tuple[str, ...], verbose: bool, quiet: bool) -> 
     """Run the service in the foreground: every watch, polled forever, with config changes picked up live.
 
     This is what the login service runs. Stop it with Ctrl-C or SIGTERM: running hooks are terminated and the
-    service exits once their polls end. Only one service runs at a time.
+    service exits once their polls end. Only one service can use a given state directory.
 
     Terminal output: on a terminal, one line per event (only warnings and errors with -q; captured output too
     with -v). When stdout is not a terminal (for example under systemd), only warnings and errors are printed
@@ -440,23 +472,18 @@ def run_service(app: App, only: tuple[str, ...], verbose: bool, quiet: bool) -> 
         _fail(str(exc))
     with ExitStack() as stack:
         try:
-            stack.enter_context(hold_lock(paths.service_lock, blocking=False))
+            stack.enter_context(hold_state_locks(paths.service_lock, paths.shared_service_lock, blocking=False))
+            locked_at = time.time()
+            write_json_atomic(paths.runtime_service_owner, {
+                "state": str(paths.state_home.resolve()),
+                "pid": os.getpid(),
+                "locked_at": locked_at,
+            })
         except LockBusy:
             _fail("another watchglass service is already running; see: watchglass status")
-        locked_at = time.time()
-        try:
-            global_config = app.load_global()
-        except ConfigError as exc:
-            _fail("\n".join(str(problem) for problem in exc.problems))
-        try:
-            discovery = discover_watches(global_config)
-        except ConfigError as exc:
-            _fail("\n".join(str(problem) for problem in exc.problems))
-        unknown = sorted(name for name in only if name not in discovery.watches)
-        if unknown:
-            # A typo here used to filter every watch out and run a service that did nothing at all.
-            _fail(f"no watch named {', '.join(repr(name) for name in unknown)}; "
-                  f"known watches: {', '.join(sorted(discovery.watches)) or 'none'}")
+        except OSError as exc:
+            _fail(f"could not claim service ownership: {exc}")
+        global_config, _ = _load_service_config(app, only)
         if quiet:
             minimum = "WARNING"
         elif verbose:
@@ -480,7 +507,7 @@ def run_service(app: App, only: tuple[str, ...], verbose: bool, quiet: bool) -> 
 
         signal.signal(signal.SIGTERM, request_stop)
         signal.signal(signal.SIGINT, request_stop)
-        service = Service(paths=paths, config_path=app.config_path, sink=sink, only=set(only),
+        service = Service(paths=paths, config_path=app.config_path.absolute(), sink=sink, only=set(only),
                           stale_before=locked_at)
         try:
             service.run(stop)
@@ -705,10 +732,11 @@ def disable(app: App, name: str) -> None:
 def poke(app: App, name: str) -> None:
     """Ask the running service to poll NAME now instead of waiting for its next scheduled poll.
 
-    The request is a file the service reads within a second, so it works on every OS. A watch that is
-    disabled (`enabled = false`, or `watchglass disable`) or parked by a rejected credential is not
-    polled: fix that first. A watch offline after ordinary failures is polled as a trial. The poll
-    itself is logged as usual; `watch.poked` comes first.
+    Run this on the service's host with its runtime directory. The service reads the request within a
+    second. A watch with `enabled = false` needs a config change. A disabled or permanently offline
+    watch requires `watchglass enable` before it can poll.
+    A watch offline after ordinary failures is polled as a trial. The log records `watch.poked`
+    before the poll.
 
     Exit status: 0 when the request is accepted, 1 if no service is running, NAME is unknown, or the
     watch will not poll.
@@ -718,8 +746,9 @@ def poke(app: App, name: str) -> None:
         require_known(app.paths, discovery, name)
     except ControlError as exc:
         _fail(str(exc))
-    if not service_running(app.paths):
-        _fail(f"no watchglass service is running; use `watchglass poll {name}` for a one-off poll")
+    problem = local_service_problem(app.paths)
+    if problem:
+        _fail(f"{problem}; use `watchglass poll {name}` for a one-off poll")
     _, watch = _load_one(app, name)
     if not watch.enabled:
         _fail(f"{name} is disabled (enabled = false); nothing to poke")
@@ -993,7 +1022,7 @@ def uninstall(app: App) -> None:
     Exit status: 0, or 1 if systemctl daemon-reload fails.
     """
     if _on_windows():
-        if service_running(app.paths) and not _request_stop(app.paths, 30.0):
+        if local_service_running(app.paths) and not _request_stop(app.paths, 30.0):
             click.echo("warning: the running service did not stop within 30s")
         result = winsched.run_powershell(winsched.unregister_script())
         if result.returncode != 0:
@@ -1065,34 +1094,185 @@ def tui(app: App) -> None:
     run(app.paths, app.config_path)
 
 
-def _request_stop(paths: Paths, timeout: float) -> bool:
-    """Ask a running service to stop; True once it has (its lock is free)."""
-    paths.stop_request.parent.mkdir(parents=True, exist_ok=True)
-    paths.stop_request.write_text(str(time.time()), encoding="utf-8")
+def _request_stop(paths: Paths, timeout: float, *, owner: dict[str, Any] | None = None) -> bool:
+    """Ask the current local service to stop and wait for it to release ownership."""
+    if owner is None:
+        owner = read_runtime_service_owner(paths)
+    if owner:
+        write_json_atomic(paths.stop_request, {"pid": owner["pid"], "locked_at": owner["locked_at"]})
+    else:
+        # Older services accept a request based on its file timestamp.
+        paths.stop_request.write_text(str(time.time()), encoding="utf-8")
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if not service_running(paths):
+        if not local_service_running(paths):
+            return True
+        replacement = read_runtime_service_owner(paths)
+        if replacement and replacement != owner:
             return True
         time.sleep(0.2)
     return False
 
 
+def _stop_service(paths: Paths, timeout: float, *, owner: dict[str, Any] | None = None) -> None:
+    if owner is None:
+        owner = read_runtime_service_owner(paths)
+    problem = local_service_problem(paths)
+    if problem:
+        _fail(problem)
+    if read_runtime_service_owner(paths) != owner:
+        _fail("the service changed while preparing to stop it; check watchglass status")
+    try:
+        stopped = _request_stop(paths, timeout, owner=owner)
+    except OSError as exc:
+        _fail(f"could not request a service stop: {exc}")
+    if not stopped:
+        _fail(f"the service did not stop within {timeout:g}s; see: watchglass logs --since 5m")
+
+
+_DAEMON_START_TIMEOUT = 10.0
+
+
+def _start_detached(app: App, only: tuple[str, ...] = ()) -> None:
+    """Launch the current install and wait for this child's running status and service lock."""
+    paths = app.paths
+    previous = read_service_status(paths)
+    host = socket.gethostname()
+    command = [sys.executable, "-m", "watchglass", "--config", str(app.config_path.absolute()), "run"]
+    for name in only:
+        command.extend(("--watch", name))
+    try:
+        ensure_private_dir(paths.runtime)
+        # A file preserves early CLI errors without leaving a pipe attached to the long-running service.
+        with tempfile.TemporaryFile(dir=paths.runtime) as errors:
+            child = subprocess.Popen(
+                command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors, start_new_session=True,
+            )
+            deadline = time.monotonic() + _DAEMON_START_TIMEOUT
+            ready = False
+            try:
+                while time.monotonic() < deadline and child.poll() is None:
+                    status = read_service_status(paths)
+                    if (
+                        status != previous
+                        and status.get("running")
+                        and status.get("pid") == child.pid
+                        and status.get("host") == host
+                        and local_service_running(paths)
+                    ):
+                        ready = True
+                        click.echo(f"watchglass service started (pid {child.pid})")
+                        return
+                    time.sleep(0.1)
+                exit_code = child.poll()
+            finally:
+                if not ready and child.poll() is None:
+                    child.terminate()
+                    try:
+                        child.wait(timeout=KILL_GRACE + DRAIN_GRACE + 5.0)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.wait()
+            errors.seek(0)
+            detail = errors.read().decode("utf-8", errors="replace").strip()
+    except (OSError, PathError) as exc:
+        _fail(f"could not start the watchglass service: {exc}")
+    if detail:
+        _fail(detail)
+    if exit_code is not None:
+        _fail(f"the service exited before startup (exit code {exit_code}); see: watchglass logs --since 5m")
+    _fail(f"the service did not start within {_DAEMON_START_TIMEOUT:g}s; see: watchglass logs --since 5m")
+
+
+def _require_detached_support() -> None:
+    if platform.IS_WINDOWS:
+        _fail("detached start and restart require POSIX; use watchglass install on Windows")
+
+
 @cli.command()
-@click.option("--timeout", type=float, default=30.0, show_default=True, help="Seconds to wait for the service to stop.")
+@click.pass_obj
+def start(app: App) -> None:
+    """Start a detached service on POSIX, including hosts without a systemd user session.
+
+    The service inherits this shell's environment and writes its usual log. The command returns
+    after the service acquires its lock and publishes status. Use `watchglass stop` to stop it.
+
+    Exit status: 0 when ready, 1 if already running or startup fails.
+    """
+    _require_detached_support()
+    _start_detached(app)
+
+
+def _positive_stop_timeout(_ctx: click.Context, _param: click.Parameter, timeout: float) -> float:
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise click.BadParameter("must be a positive finite number")
+    return timeout
+
+
+@cli.command()
+@click.option("--timeout", type=float, default=30.0, show_default=True, callback=_positive_stop_timeout,
+              help="Seconds to wait for the service to stop.")
+@click.pass_obj
+def restart(app: App, timeout: float) -> None:
+    """Replace an unmanaged service with a detached one on POSIX, or start one if stopped.
+
+    Run this on the service's host, with its runtime directory. The replacement uses this
+    watchglass installation, retains the running service's config and watch selection, and
+    accepts a config override through the global `--config` option or `WATCHGLASS_CONFIG`.
+    Supply that override when an older service reports a relative config path. Restart checks
+    the replacement configuration for active watches before stopping the service.
+    Use `systemctl --user restart watchglass` for a service managed by systemd.
+
+    Exit status: 0 when the replacement is ready, 1 if stop or startup fails.
+    """
+    _require_detached_support()
+    only: tuple[str, ...] = ()
+    if service_running(app.paths):
+        problem = local_service_problem(app.paths)
+        if problem:
+            _fail(problem)
+        owner = read_runtime_service_owner(app.paths)
+        saved = read_status(app.paths) or {}
+        current = saved.get("service")
+        if (not isinstance(current, dict) or not current.get("running")
+                or (owner and current.get("pid") != owner["pid"])):
+            _fail("the running service has not published its status; check watchglass status and retry")
+        if not app.config_explicit and isinstance(config_path := current.get("config"), str):
+            path = Path(config_path)
+            if not path.is_absolute():
+                _fail("the running service used a relative config path; specify it with watchglass --config PATH restart")
+            app = App(app.paths, path)
+        selected = current.get("only")
+        if isinstance(selected, list):
+            only = tuple(name for name in selected if isinstance(name, str))
+        config, discovery = _load_service_config(app, only)
+        # A running watch can carry on with its last valid config after a broken edit.
+        # Validate the watches it currently runs before losing that config on restart.
+        active = saved.get("watches")
+        if isinstance(active, dict):
+            try:
+                for name in sorted(active.keys() & discovery.watches.keys()):
+                    load_watch_config(discovery.watches[name], config.defaults)
+            except ConfigError as exc:
+                _fail("\n".join(str(problem) for problem in exc.problems))
+        _stop_service(app.paths, timeout, owner=owner)
+    _start_detached(app, only)
+
+
+@cli.command()
+@click.option("--timeout", type=float, default=30.0, show_default=True, callback=_positive_stop_timeout,
+              help="Seconds to wait for the service to stop.")
 @click.pass_obj
 def stop(app: App, timeout: float) -> None:
     """Ask the running service to stop, and wait until it has. Works on every OS (the way to stop it on Windows).
 
-    Running hooks are terminated and the service exits once their polls end.
+    Run this on the service's host, with its runtime directory. Running hooks are terminated and
+    the service exits once their polls end.
 
     Exit status: 0 when the service has stopped, 1 if none is running or it did not stop in time.
     """
-    if not service_running(app.paths):
-        _fail("no watchglass service is running")
-    if _request_stop(app.paths, timeout):
-        click.echo("watchglass service stopped")
-    else:
-        _fail(f"the service did not stop within {timeout:g}s; see: watchglass logs --since 5m")
+    _stop_service(app.paths, timeout)
+    click.echo("watchglass service stopped")
 
 
 def _scp_options(function):

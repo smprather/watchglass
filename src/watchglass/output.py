@@ -161,7 +161,8 @@ def _poll_end(record: dict[str, Any], level: int) -> str:
 
 
 def _service_start(record: dict[str, Any], level: int) -> str:
-    return f"service started (version {record.get('version')}, config {record.get('config')})"
+    host = f"host {record['host']}, " if record.get("host") else ""
+    return f"service started ({host}version {record.get('version')}, config {record.get('config')})"
 
 
 def _service_stop(record: dict[str, Any], level: int) -> str:

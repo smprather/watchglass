@@ -553,3 +553,15 @@ def test_alerts_outrank_idle_when_the_service_is_not_running(xdg, make_watch):
     monitor = Monitor(xdg, xdg.config_file)
     monitor.refresh()
     assert rows_by_name(monitor.status())["a"].state == "degraded"
+
+
+def test_banner_identifies_the_host_that_owns_shared_state(xdg):
+    document = status_document()
+    document["service"]["host"] = "compute-17"
+    publish(xdg, document)
+    monitor = Monitor(xdg, xdg.config_file)
+    with hold_lock(xdg.state_home / "service.lock"):
+        monitor.refresh()
+        status = monitor.status()
+    assert status.service["running"]
+    assert "compute-17" in banner_text(status, time.time())

@@ -41,6 +41,10 @@ class Unknown(Exception):
         self.reason = reason
 
 
+class PermanentFailure(Exception):
+    """Raise from a hook to take the watch offline until an operator enables it."""
+
+
 class CommandFailed(Exception):
     """Raised by Ctx.run() when a command exits nonzero and check=True.
 

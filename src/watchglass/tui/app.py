@@ -14,7 +14,7 @@ from textual.widgets import DataTable, Footer, RichLog, Static
 
 from watchglass.control import ack_watch, poke_watch
 from watchglass.output import NORMAL, sanitize
-from watchglass.statusview import service_running
+from watchglass.statusview import local_service_problem
 from watchglass.tui import monitor as view
 from watchglass.tui.monitor import Monitor, Status, WatchRow
 
@@ -304,8 +304,9 @@ class WatchglassApp(App[None]):
 
     def poke(self, name: str) -> None:
         """Poke `name` if the service is running; a double-click reaches this without a selection change."""
-        if not service_running(self.monitor.paths):
-            self.notify("no watchglass service is running", severity="warning")
+        problem = local_service_problem(self.monitor.paths)
+        if problem:
+            self.notify(problem, severity="warning")
             return
         try:
             poke_watch(self.monitor.paths, name)

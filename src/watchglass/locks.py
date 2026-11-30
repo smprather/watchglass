@@ -68,6 +68,25 @@ def hold_lock(
         locked = True
         yield
     finally:
-        if locked:
-            platform.unlock(fd)
-        os.close(fd)
+        try:
+            if locked:
+                platform.unlock(fd)
+        finally:
+            os.close(fd)
+
+
+@contextmanager
+def hold_state_locks(
+    runtime: Path,
+    shared: Path,
+    *,
+    blocking: bool = True,
+    on_wait: Callable[[], None] | None = None,
+) -> Generator[None]:
+    """Serialize with current and legacy processes, even when the runtime is host-local."""
+    with hold_lock(runtime, blocking=blocking, on_wait=on_wait):
+        if shared.resolve() == runtime.resolve():
+            yield
+        else:
+            with hold_lock(shared, blocking=blocking, on_wait=on_wait):
+                yield
