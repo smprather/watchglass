@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from watchglass import __version__, platform
-from watchglass.ctx import Ctx, Unknown
+from watchglass.ctx import Ctx, PermanentFailure, Unknown
 from watchglass.hooks import CHECK, HOOK_NAMES, WATCH_PY
 from watchglass.protocol import PROTOCOL_VERSION, encode, normalize_payload
 
@@ -61,15 +61,18 @@ def _exception_info(exc: BaseException) -> dict[str, str]:
 
 
 def _exception_result(exc: BaseException) -> dict[str, Any]:
-    """A failed hook: the exception, plus the permanent classification when it carries one (issue 24)."""
+    """Report the exception and any reason to suspend retries."""
     result: dict[str, Any] = {
         "status": "error",
         "reason": f"{type(exc).__name__}: {exc}",
         "exception": _exception_info(exc),
     }
-    permanent = getattr(exc, "permanent_reason", None)
-    if isinstance(permanent, str) and permanent:
-        result["permanent_reason"] = permanent
+    if isinstance(exc, PermanentFailure):
+        result["permanent_failure"] = str(exc).strip() or "Python hook raised PermanentFailure"
+    else:
+        rejection = getattr(exc, "permanent_reason", None)
+        if isinstance(rejection, str) and rejection:
+            result["permanent_reason"] = rejection
     return result
 
 

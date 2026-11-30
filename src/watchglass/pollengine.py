@@ -66,6 +66,7 @@ class PollReport:
     dry_run: bool = False
     trial: bool = False
     permanent_reason: str | None = None
+    permanent_failure: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -86,6 +87,7 @@ class PollReport:
             "dry_run": self.dry_run,
             "trial": self.trial,
             "permanent_reason": self.permanent_reason,
+            "permanent_failure": self.permanent_failure,
         }
 
 
@@ -131,7 +133,7 @@ class PollEngine:
         faked = fake is not None
         self._sink(make_record("poll.start", **tag, condition=state.condition, faked=faked, dry_run=dry_run, trial=trial, events=len(events)))
         hooks, problem = watch_hooks(watch.watch_dir, watch.hooks, watch.recipe)
-        check_permanent: str | None = None
+        failed_hook: HookResult | None = None
         if problem is None and fake is None and CHECK not in hooks:
             problem = NO_CHECK
         if problem is not None:
@@ -142,7 +144,7 @@ class PollEngine:
             result = self._run(watch, CHECK, poll_id, state.condition, None, watch.check_timeout, events, on_hook)
             outcome, reason, payload = result.outcome(), result.reason, result.payload
             if result.status in FAILED_STATUSES:
-                check_permanent = result.permanent_reason
+                failed_hook = result
         plan = plan_poll(state, outcome, hooks)
         answered = outcome in (Outcome.TRUE, Outcome.FALSE, Outcome.UNKNOWN)
         self._sink(
@@ -162,6 +164,7 @@ class PollEngine:
         )
         results: list[HookResult] = []
         rejection: str | None = None
+        permanent_failure: str | None = None
         if dry_run:
             after, failed = finish_poll(plan, [(hook, True) for hook in plan.actions])
         else:
@@ -170,11 +173,11 @@ class PollEngine:
                                    on_hook)
                 results.append(result)
                 if not result.succeeded:
+                    failed_hook = result
                     break
-            rejection = check_permanent or next(
-                (result.permanent_reason for result in results if not result.succeeded and result.permanent_reason),
-                None,
-            )
+            if failed_hook is not None:
+                rejection = failed_hook.permanent_reason
+                permanent_failure = failed_hook.permanent_failure
             after, failed = finish_poll(
                 plan, [(result.hook, result.succeeded) for result in results], rejection=rejection
             )
@@ -186,7 +189,8 @@ class PollEngine:
                 failed=failed,
                 failures=after.failures,
                 rejections=after.rejections,
-                permanent_reason=rejection if not dry_run else None,
+                permanent_reason=rejection,
+                permanent_failure=permanent_failure,
                 condition=after.condition,
                 pending_edge=_edge(after),
                 dry_run=dry_run,
@@ -206,7 +210,8 @@ class PollEngine:
             faked=faked,
             dry_run=dry_run,
             trial=trial,
-            permanent_reason=rejection if not dry_run else None,
+            permanent_reason=rejection,
+            permanent_failure=permanent_failure,
         )
 
     def _emit_message(self, tag: dict[str, Any], message: dict[str, Any]) -> None:

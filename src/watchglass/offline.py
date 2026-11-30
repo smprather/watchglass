@@ -29,7 +29,7 @@ class OfflineMarker:
     since: str
     by_user: bool = False
     last_failure: str | None = None
-    permanent: bool = False  # a rejected credential/host key: no trial polls will ever succeed (issue 24)
+    permanent: bool = False  # a permanent hook failure or rejected credential/host key, with no trial polls
 
     def since_epoch(self) -> float:
         try:

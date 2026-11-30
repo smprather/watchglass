@@ -119,7 +119,7 @@ class Monitor:
         self._thread: threading.Thread | None = None
         self._status: dict[str, Any] | None = None
         self._running = False
-        self._pid: int | None = None
+        self._service_identity: tuple[Any, ...] | None = None
         self._discovery: Discovery | None = None
         self._discovery_at = 0.0
         self._discovery_error: str | None = None
@@ -174,12 +174,12 @@ class Monitor:
         """Re-read status.json and the service's liveness; re-discover the config when due."""
         self._status = read_status(self.paths)
         self._running = service_running(self.paths)
-        pid_raw = ((self._status or {}).get("service") or {}).get("pid")
-        pid = pid_raw if isinstance(pid_raw, int) else None
+        service = (self._status or {}).get("service") or {}
+        identity = tuple(service.get(key) for key in ("host", "pid", "started"))
         with self._lock:
-            if not self._running or (self._pid is not None and pid != self._pid):
+            if not self._running or (self._service_identity is not None and identity != self._service_identity):
                 self._open.clear()  # a stopped or restarted service has no polls in flight
-            self._pid = pid if self._running else None
+            self._service_identity = identity if self._running else None
         if self._discovery is None or time.monotonic() - self._discovery_at >= DISCOVERY_EVERY:
             self.rescan()
 
@@ -201,7 +201,7 @@ class Monitor:
         document = collect_status(self.paths, discovery, [])
         saved_service = (self._status or {}).get("service") or {}
         service = dict(document["service"])
-        for key in ("pid", "version", "started", "updated", "config", "config_error", "only"):
+        for key in ("pid", "host", "version", "started", "updated", "config", "config_error", "only"):
             if service.get(key) is None:
                 service[key] = saved_service.get(key)
         age = None if service.get("updated") is None else time.time() - (_epoch(service["updated"]) or 0.0)
@@ -531,7 +531,8 @@ def banner_text(status: Status, now: float) -> str:
     service = status.service
     age = _age_text(service.get("updated"), now)
     if service.get("running"):
-        line = f"watchglass · service running (pid {service.get('pid')}, {service.get('version')})"
+        host = f"host {service['host']}, " if service.get("host") else ""
+        line = f"watchglass · service running ({host}pid {service.get('pid')}, {service.get('version')})"
         if age is None:
             line += " · status age unknown"
         else:

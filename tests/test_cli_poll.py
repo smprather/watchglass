@@ -4,6 +4,7 @@ from click.testing import CliRunner
 
 from portable import toml_path
 from watchglass.cli import cli
+from watchglass.offline import read_offline
 
 WATCH_PY = '''
     def check(ctx):
@@ -79,6 +80,20 @@ def test_failed_poll_exits_1(xdg, make_watch):
     result = run("poll", "w")
     assert result.exit_code == 1
     assert "check → error" in result.output
+
+
+def test_manual_permanent_failure_does_not_park_the_watch(xdg, make_watch):
+    make_watch("w", files={"watch.py": '''
+        from watchglass import PermanentFailure
+
+        def check(ctx):
+            raise PermanentFailure("unsupported manifest")
+    '''})
+    result = run("poll", "w", "--json")
+    assert result.exit_code == 1
+    (report,) = json.loads(result.output)["polls"]
+    assert report["failed"] and report["permanent_failure"] == "unsupported manifest"
+    assert read_offline(xdg, "w") is None
 
 
 def test_config_option_selects_watch_dirs(xdg, tmp_path, make_watch):

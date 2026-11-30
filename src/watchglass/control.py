@@ -8,7 +8,7 @@ from pathlib import Path
 
 from watchglass.alertstore import clear_alerts
 from watchglass.config import Discovery, WatchNotFound, find_watch, is_valid_watch_name
-from watchglass.locks import LockBusy, hold_lock
+from watchglass.locks import LockBusy, hold_state_locks
 from watchglass.offline import OfflineMarker, clear_offline, iso_time, read_offline, write_offline
 from watchglass.paths import Paths
 
@@ -99,7 +99,7 @@ def rename_watch(paths: Paths, discovery: Discovery, old: str, new: str) -> tupl
             "delete it or choose another name"
         )
     try:
-        with hold_lock(paths.watch_lock(old), blocking=False):
+        with hold_state_locks(paths.runtime_watch_lock(old), paths.watch_lock(old), blocking=False):
             os.rename(old_dir, new_dir)
             if old_state.exists():
                 new_state.parent.mkdir(parents=True, exist_ok=True)

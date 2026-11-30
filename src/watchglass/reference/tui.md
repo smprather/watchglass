@@ -12,7 +12,7 @@ up only if an existing field changes meaning, so a consumer can rely on the ones
 
 ## What it shows
 
-- **The banner**: whether the service is running, its pid and version, and how old the status is. When the
+- **The banner**: whether the service is running, its host, pid and version, and how old the status is. When the
   service is not running — or its status is more than a few seconds old — the age is marked stale, `NEXT` shows
   `—` instead of a countdown, and the rest is the last known status.
 - **The table**: one row per watch. `WATCH`; `STATE` (`online`, `degraded`, `waiting`, `polling`, `transferring`,
@@ -65,7 +65,7 @@ A record that watchglass does not recognise yet stays visible at verbose rather 
 | `a` | every watch's records instead of the selected one's |
 | `v` | cycle the pane's verbosity: quiet → normal → verbose |
 | `space` | pause the pane (records keep arriving; the header counts them) |
-| `p` | poke the selected watch: ask the running service to poll it now |
+| `p` | ask the service to poll the selected watch from its host and runtime directory |
 | `x` | acknowledge the selected watch's alerts (deletes its `alerts.json`): `degraded` back to `online` |
 | `r` | re-read the config now (new and removed watches) |
 

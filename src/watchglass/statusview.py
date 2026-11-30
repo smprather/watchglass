@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from watchglass import transfer
@@ -12,22 +13,65 @@ from watchglass.config import Discovery
 from watchglass.durations import format_duration
 from watchglass.locks import probe_lock
 from watchglass.offline import read_offline
-from watchglass.paths import Paths
+from watchglass.paths import Paths, pid_alive
+
+
+def local_service_running(paths: Paths) -> bool:
+    """Whether a service accepts requests in this runtime directory."""
+    with probe_lock(paths.service_lock) as held:
+        if not held:
+            return False
+    owner = read_runtime_service_owner(paths)
+    if owner:
+        return owner.get("state") == str(paths.state_home.resolve())
+    # A legacy service can only hold the runtime lock. An independently held state lock
+    # belongs to a newer service with a different runtime.
+    if paths.service_lock.resolve() == paths.shared_service_lock.resolve():
+        return True
+    with probe_lock(paths.shared_service_lock) as held:
+        return not held
 
 
 def service_running(paths: Paths) -> bool:
-    if not paths.runtime.is_dir():
-        return False
-    with probe_lock(paths.service_lock) as held:
-        return held
+    """Whether this state directory has an owner, including a legacy service in this runtime."""
+    with probe_lock(paths.shared_service_lock) as held:
+        if held:
+            return True
+    return local_service_running(paths)
 
 
-def read_status(paths: Paths) -> dict[str, Any] | None:
+def local_service_problem(paths: Paths) -> str | None:
+    if local_service_running(paths):
+        return None
+    with probe_lock(paths.shared_service_lock) as held:
+        if held:
+            host = read_service_status(paths).get("host")
+            owner = f" on {host}" if host else ""
+            return f"watchglass service is running{owner}; use the service's host and runtime directory"
+    return "no watchglass service is running"
+
+
+def _read_object(path: Path) -> dict[str, Any] | None:
     try:
-        data = json.loads(paths.status_file.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def read_status(paths: Paths) -> dict[str, Any] | None:
+    return _read_object(paths.status_file)
+
+
+def read_runtime_service_owner(paths: Paths) -> dict[str, Any]:
+    owner = _read_object(paths.runtime_service_owner) or {}
+    pid = owner.get("pid")
+    return owner if isinstance(pid, int) and pid > 0 and pid_alive(pid) else {}
+
+
+def read_service_status(paths: Paths) -> dict[str, Any]:
+    service = (read_status(paths) or {}).get("service")
+    return service if isinstance(service, dict) else {}
 
 
 def orphaned_state(paths: Paths, discovery: Discovery) -> list[str]:
@@ -52,7 +96,7 @@ def collect_status(paths: Paths, discovery: Discovery, names: list[str]) -> dict
     service: dict[str, Any] = {"running": running}
     if running:
         saved_service = saved.get("service", {})
-        service.update({key: saved_service.get(key) for key in ("pid", "version", "started", "updated", "config_error")})
+        service.update({key: saved_service.get(key) for key in ("pid", "host", "version", "started", "updated", "config_error")})
     return {
         "service": service,
         "watches": watches,
@@ -101,6 +145,8 @@ def failure_kind(entry: dict[str, Any]) -> str | None:
     last = entry.get("last_poll")
     if not isinstance(last, dict) or not last.get("failed"):
         return None
+    if last.get("permanent_failure"):
+        return "permanent hook failure"
     reason = _failed_reason(last).lower()
     offline = entry.get("offline")
     if isinstance(offline, dict) and offline.get("permanent"):
@@ -174,8 +220,9 @@ def _watch_line(name: str, entry: dict[str, Any], now: float) -> str:
 def format_status(document: dict[str, Any], now: float) -> list[str]:
     service = document["service"]
     if service["running"]:
+        host = f"host {service['host']}, " if service.get("host") else ""
         lines = [
-            f"service: running (pid {service.get('pid')}, version {service.get('version')}, "
+            f"service: running ({host}pid {service.get('pid')}, version {service.get('version')}, "
             f"status updated {_ago(service.get('updated'), now)} ago)"
         ]
         if service.get("config_error"):

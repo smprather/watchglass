@@ -13,6 +13,7 @@ from watchglass.pollengine import PollEngine
 from watchglass.runner import Runner
 from watchglass.scheduler import WatchRunner
 from watchglass.state import Outcome, WatchState
+from watchglass.statusview import failure_kind
 
 
 class Clock:
@@ -218,6 +219,70 @@ def test_a_rejected_credential_can_be_tolerated_or_disabled(xdg, make_watch, run
     assert read_offline(xdg, "w0") is None and off.state.rejections == 1
 
 
+def test_a_permanent_hook_failure_parks_after_one_side_effect(xdg, make_watch, runner_for):
+    watch_dir = make_watch(
+        "w",
+        config='max_failures = 5\nmax_auth_failures = 0\nretry_after = "10m"\n',
+        files={"watch.py": '''
+            from watchglass import PermanentFailure
+
+            def check(ctx):
+                return not (ctx.watch_dir / "fixed").exists()
+
+            def on_true(ctx):
+                with (ctx.data_dir / "attempts").open("a", encoding="utf-8") as output:
+                    output.write("attempt\\n")
+                raise PermanentFailure("bad bundle checksum")
+        '''},
+    )
+    clock, records, alerts = Clock(), [], []
+    runner = runner_for(watch_dir, records, alerts, clock)
+    report = runner.poll_once(clock())
+    marker = read_offline(xdg, "w")
+    assert marker is not None and marker.permanent and not marker.by_user
+    assert report.failed and report.permanent_failure == "bad bundle checksum"
+    assert runner.state.failures == 1 and runner.state.rejections == 0
+    assert "bad bundle checksum" in marker.reason and "watchglass enable w" in marker.reason
+    assert marker.last_failure == "on_true failed: PermanentFailure: bad bundle checksum"
+    assert events(records, "watch.offline")[0]["permanent"] is True
+    assert [event for event, _, _ in alerts] == ["offline"]
+    assert failure_kind(runner.snapshot(clock())) == "permanent hook failure"
+
+    clock.now += 10_000
+    assert runner.poke() == f"offline: {marker.reason}"
+    assert runner.poll_once(clock()) is None
+    restarted = runner_for(watch_dir, [], [], clock)
+    assert restarted.seconds_until_due(clock()) is None
+    assert restarted.poll_once(clock()) is None
+
+    (watch_dir / "fixed").touch()
+    clear_offline(xdg, "w")
+    report = restarted.poll_once(clock())
+    assert report.outcome is Outcome.FALSE and not report.failed
+    assert (xdg.watch_data_dir("w") / "attempts").read_text(encoding="utf-8").splitlines() == ["attempt"]
+
+
+def test_a_permanent_check_failure_ends_trial_polls(xdg, make_watch, runner_for):
+    watch_dir = make_watch(
+        "w",
+        config='max_failures = 0\nmax_auth_failures = 9\nretry_after = "1m"\n',
+        files={"watch.py": '''
+            from watchglass import PermanentFailure
+
+            def check(ctx):
+                raise PermanentFailure("unsupported manifest")
+        '''},
+    )
+    clock = Clock()
+    write_offline(xdg, "w", OfflineMarker(reason="ordinary failure", since=iso_time(clock() - 60)))
+    runner = runner_for(watch_dir, [], [], clock)
+    report = runner.poll_once(clock())
+    assert report.trial and report.outcome is Outcome.ERROR
+    marker = read_offline(xdg, "w")
+    assert marker is not None and marker.permanent and "unsupported manifest" in marker.reason
+    assert runner.seconds_until_due(clock()) is None
+
+
 def test_an_ordinary_failure_is_still_retried_normally(xdg, make_watch, runner_for):
     """The classifier must not turn an outage into a permanent park."""
     failing = py('import sys; sys.stderr.write("ssh: connect to host h port 22: Connection refused\\n"); sys.exit(255)')
@@ -329,15 +394,15 @@ def test_directory_renamed_while_waiting_for_the_lock(xdg, make_watch, runner_fo
     watch_dir = make_watch("w", config='[hooks]\ncheck = ["true"]\n')
     clock, records = Clock(), []
     runner = runner_for(watch_dir, records, [], clock)
-    real_hold_lock = scheduler_module.hold_lock
+    real_hold_lock = scheduler_module.hold_state_locks
 
     @contextlib.contextmanager
-    def renaming_lock(path, **kwargs):
+    def renaming_lock(runtime, shared, **kwargs):
         watch_dir.rename(watch_dir.parent / "renamed")
-        with real_hold_lock(path, **kwargs):
+        with real_hold_lock(runtime, shared, **kwargs):
             yield
 
-    monkeypatch.setattr(scheduler_module, "hold_lock", renaming_lock)
+    monkeypatch.setattr(scheduler_module, "hold_state_locks", renaming_lock)
     assert runner.poll_once(clock()) is None
     assert runner.state.failures == 0
     assert not xdg.watch_state_dir("w").exists()
@@ -444,3 +509,28 @@ def test_a_restart_does_not_announce_an_alert_already_recorded(xdg, make_watch, 
     runner.poll_once(clock())
     assert alerts == []
     assert runner.snapshot(clock())["alerts"]["count"] == 1
+
+
+def test_shutdown_preserves_a_completed_permanent_failure(xdg, make_watch, runner_for, monkeypatch):
+    watch_dir = make_watch("w", files={"watch.py": '''
+        from watchglass import PermanentFailure
+
+        def check(ctx):
+            return True
+
+        def on_true(ctx):
+            raise PermanentFailure("installer partly completed")
+    '''})
+    clock = Clock()
+    runner = runner_for(watch_dir, [], [], clock)
+    poll = runner._engine.poll
+
+    def stop_after_result(*args, **kwargs):
+        report = poll(*args, **kwargs)
+        runner.stop()
+        return report
+
+    monkeypatch.setattr(runner._engine, "poll", stop_after_result)
+    assert runner.poll_once(clock()).permanent_failure == "installer partly completed"
+    marker = read_offline(xdg, "w")
+    assert marker is not None and marker.permanent

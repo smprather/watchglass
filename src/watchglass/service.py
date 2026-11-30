@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import socket
 import threading
 import time
 import traceback
@@ -68,6 +70,7 @@ class Service:
         self._watch_errors: dict[str, str] = {}
         self._reported_problems: frozenset[str] = frozenset()
         self._started = clock()
+        self._host = socket.gethostname()
         self._tick_error: str | None = None
         self._stale_before = stale_before
 
@@ -100,6 +103,7 @@ class Service:
         self._sink(
             make_record(
                 "service.start",
+                host=self._host,
                 version=__version__,
                 config=str(self.config_path),
                 watch_dirs=[str(path) for path in self.global_config.watch_dirs],
@@ -127,11 +131,19 @@ class Service:
         """True (once) when `watchglass stop` asked this service to stop. Requests older than the lock are stale."""
         request = self.paths.stop_request
         try:
-            written = request.stat().st_mtime
+            with request.open(encoding="utf-8", errors="replace") as handle:
+                written = os.fstat(handle.fileno()).st_mtime
+                try:
+                    target = json.load(handle)
+                except ValueError:
+                    target = None
             request.unlink()
         except OSError:
             return False
-        if self._stale_before is not None and written < self._stale_before:
+        if isinstance(target, dict):
+            if target.get("pid") != os.getpid() or target.get("locked_at") != self._stale_before:
+                return False
+        elif self._stale_before is not None and written < self._stale_before:
             return False
         self._sink(make_record("service.stop_requested"))
         return True
@@ -300,6 +312,7 @@ class Service:
             "service": {
                 "running": running,
                 "pid": os.getpid(),
+                "host": self._host,
                 "version": __version__,
                 "started": iso_time(self._started),
                 "updated": iso_time(now),

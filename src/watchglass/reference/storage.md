@@ -13,11 +13,29 @@
 | `$XDG_STATE_HOME/watchglass/watches/<name>/data/` | The watch's persistent storage (`ctx.data_dir`). |
 | `$XDG_STATE_HOME/watchglass/watches/<name>/data/ledgers/<ledger>.json` | Ledgers. |
 | `$XDG_RUNTIME_DIR/watchglass/<pid>/<name>/` | Run-only scratch space for one watchglass process (`ctx.run_dir`). |
-| `$XDG_RUNTIME_DIR/watchglass/locks/<name>.lock` | Held while the watch is being polled. |
+| `$XDG_STATE_HOME/watchglass/service.lock` | Held by the one service that owns this state directory. |
+| `$XDG_STATE_HOME/watchglass/locks/<name>.lock` | Held while the service or a manual command polls this watch. |
+| `$XDG_RUNTIME_DIR/watchglass/service.lock` and `service-owner.json` | Identify the local service that reads this runtime directory's requests. |
+| `$XDG_RUNTIME_DIR/watchglass/locks/<name>.lock` | Coordinates with older watchglass processes during a same-host upgrade. |
 
 On Windows the defaults are `%APPDATA%\watchglass` for configuration and watches, `%LOCALAPPDATA%\watchglass` for state and logs, and `%LOCALAPPDATA%\watchglass\run` for run-only data. Setting the XDG variables overrides them on Windows too.
 
 `XDG_CONFIG_HOME` defaults to `~/.config` and `XDG_STATE_HOME` to `~/.local/state`. `XDG_RUNTIME_DIR` is normally `/run/user/<uid>`: private, in memory, and deleted at logout. Without it watchglass uses `$TMPDIR/watchglass-<uid>` (or `/tmp/watchglass-<uid>`), created with mode 0700, and refuses to use it if anyone else could read it.
+
+## Sharing state across hosts
+
+One service at a time can open a shared state directory. The service and manual polls also
+use per-watch locks there, so they serialize access to the same watch's persistent data.
+`watchglass status`, the TUI banner and the `service.start` record show the owning hostname.
+Run `stop`, `restart` and `poke` from the owner's host with the runtime directory used to start the service.
+
+The shared filesystem must enforce advisory locks across clients. On Linux NFS, use normal server-side
+locking and avoid mount settings such as `nolock` or `local_lock=flock`. Leave the lock files in place.
+The operating system releases the locks when their holder exits, including after a crash.
+
+When upgrading a shared deployment from a version that locked only the runtime directory, stop the old
+service and poll processes on every participating host before starting the new version. Upgrade each host
+that uses the shared state so every process participates in the shared locks.
 
 ## Upgrading from keepwatch
 

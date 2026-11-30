@@ -1,4 +1,5 @@
 import json
+import os
 import textwrap
 import threading
 import time
@@ -7,6 +8,7 @@ import pytest
 
 from watchglass import service as service_module
 from watchglass.config import ConfigError
+from watchglass.paths import write_json_atomic
 from watchglass.service import Service
 
 
@@ -210,3 +212,14 @@ def test_stop_request_file_stops_the_service(xdg, make_watch):
     assert not thread.is_alive()
     assert not xdg.stop_request.exists()
     assert [r["event"] for r in records][-2:] == ["service.stop_requested", "service.stop"]
+
+
+
+def test_stop_request_from_a_prior_launch_does_not_stop_the_current_service(xdg):
+    service = make_service(xdg, [], stale_before=100.0)
+    write_json_atomic(xdg.stop_request, {"pid": os.getpid(), "locked_at": 90.0})
+    assert not service._stop_requested()
+    assert not xdg.stop_request.exists()
+
+    write_json_atomic(xdg.stop_request, {"pid": os.getpid(), "locked_at": 100.0})
+    assert service._stop_requested()
