@@ -71,6 +71,21 @@ def options_of(observer):
     return json.loads(json.loads(first.split(" = ", 1)[1]))
 
 
+def test_a_wrong_shape_checkpoint_degrades_to_empty_expected_instead_of_crashing(make_watch, xdg, tmp_path):
+    """Valid JSON with a list where the files object belongs used to raise AttributeError in the
+    service thread on every sync. It now reads as empty expected state with one line."""
+    remote_dir = tmp_path / "out"
+    remote_dir.mkdir()
+    observer, _, _ = tree_observer(make_watch, xdg, remote_dir)
+    checkpoint = observer._checkpoint
+    assert checkpoint is not None
+    checkpoint.parent.mkdir(parents=True, exist_ok=True)
+    checkpoint.write_text(json.dumps({"files": [1, 2], "dirs": "sub"}), encoding="utf-8")
+    assert observer._expected() == {"expected_files": [], "expected_dirs": []}
+    checkpoint.write_text(json.dumps({"files": {"a": "xy"}, "dirs": []}), encoding="utf-8")
+    assert observer._expected() == {"expected_files": [], "expected_dirs": []}
+
+
 def test_expected_paths_follow_the_watchers_own_separator():
     """The watcher walks with os.path.join on its host: a Windows tree gets backslashes, a POSIX tree slashes.
 

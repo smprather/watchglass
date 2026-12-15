@@ -58,6 +58,23 @@ def test_a_plan_survives_the_payload_round_trip():
     assert mirror.Plan.from_payload(plan.as_dict()) == plan
 
 
+def test_plan_pull_normalizes_the_remote_root():
+    """The watcher walks the normalized absolute dir; a root written with `..` must still match its paths."""
+    events = [{"event": "files", "entries": [["/r/a.txt", 2, 10.0]]}]
+    assert mirror.plan_pull(events, {}, set(), remote_dir="/other/../r").copy == ("a.txt",)
+
+
+def test_a_wrong_shape_checkpoint_is_corrupt_not_a_crash():
+    from watchglass.ctx import CheckpointCorrupt
+
+    with pytest.raises(CheckpointCorrupt):
+        mirror.files_of({"files": [1, 2], "dirs": []})
+    with pytest.raises(CheckpointCorrupt):
+        mirror.files_of({"files": {"a": "xy"}, "dirs": []})
+    with pytest.raises(CheckpointCorrupt):
+        mirror.dirs_of({"files": {}, "dirs": "sub"})
+
+
 def test_the_checkpoint_document_round_trips():
     document = mirror.as_document({"a": [1, 2.0]}, {"b"})
     assert document == {"version": 1, "files": {"a": [1, 2.0]}, "dirs": ["b"]}

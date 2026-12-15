@@ -80,6 +80,29 @@ def test_reports_settled_files_once(tmp_path, make_watch, xdg):
     assert started["kind"] == "files" and started["native"] is True
 
 
+def test_a_non_utf8_name_is_skipped_once_and_never_crashes_the_observer(tmp_path, make_watch, xdg):
+    """A surrogateescape filename used to raise in emit after being marked reported: no crash record,
+    no good events after it, and the event lost silently on every restart."""
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    (inbox / "good.gz").write_bytes(b"x")
+    age(inbox / "good.gz")
+    bad = inbox / os.fsdecode(b"bad-\xff.gz")
+    bad.write_bytes(b"y")
+    age(bad)
+    observer, events, records = files_observer(make_watch, xdg, inbox)
+    observer.start()
+    try:
+        assert wait_for(lambda: len(events) == 1)
+        time.sleep(2.5)
+    finally:
+        stop(observer)
+    assert [event["name"] for event in events] == ["good.gz"]
+    assert kinds(records, "observer.crash") == []
+    notes = [r for r in records if "not UTF-8" in str(r.get("text", ""))]
+    assert len(notes) == 1
+
+
 def test_ignored_names_are_never_reported(tmp_path, make_watch, xdg):
     inbox = tmp_path / "inbox"
     inbox.mkdir()

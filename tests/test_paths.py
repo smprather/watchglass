@@ -129,6 +129,25 @@ def test_resolve_paths_moves_the_old_config_and_state_once(tmp_path, capsys):
     assert paths.runtime == tmp_path / "run" / "watchglass"  # run-only data is never moved
 
 
+def test_a_staging_tree_from_an_interrupted_migration_is_discarded_and_redone(tmp_path):
+    """A crash mid-copy used to leave a partial tree at the new home, which later runs treated as
+    migrated. The copy now stages beside the target, so a leftover staging tree is known-incomplete:
+    it is removed and the move is redone from the still-complete old tree."""
+    env = legacy_env(tmp_path)
+    old_config = tmp_path / "config" / "keepwatch"
+    (old_config / "watches" / "a").mkdir(parents=True)
+    (old_config / "watches" / "a" / "watch.toml").write_text("x = 1\n", encoding="utf-8")
+    staging = tmp_path / "config" / ".watchglass.migrating"
+    (staging / "watches").mkdir(parents=True)
+    (staging / "partial").write_text("junk", encoding="utf-8")
+
+    paths = resolve_paths(env, uid=1000)
+
+    assert (paths.config_home / "watches" / "a" / "watch.toml").read_text(encoding="utf-8") == "x = 1\n"
+    assert not (paths.config_home / "partial").exists()
+    assert not staging.exists() and not old_config.exists()
+
+
 def test_resolve_paths_does_not_overwrite_a_new_directory(tmp_path):
     env = legacy_env(tmp_path)
     old_config = tmp_path / "config" / "keepwatch"

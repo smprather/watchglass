@@ -43,6 +43,12 @@ def test_parse_duration_rejects(value, fragment):
         parse_duration(value)
 
 
+def test_a_huge_toml_integer_is_a_duration_error_not_an_overflow():
+    """The numeric branch used to let OverflowError escape load_watch_config and abort the service tick."""
+    with pytest.raises(DurationError, match="too large"):
+        parse_duration(10**400)
+
+
 @pytest.mark.parametrize(
     "seconds, text",
     [(90, "1m30s"), (3600, "1h"), (0, "0s"), (0.5, "0.5s"), (86401, "1d1s")],

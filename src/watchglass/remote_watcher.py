@@ -360,14 +360,27 @@ class TreeWatcher(object):
         return name
 
     def walk(self):
-        """(files, dirs, held, fresh): the whole tree. `held` are files still inside `settle`, not gone."""
+        """(files, dirs, held, fresh, blocked): the whole tree.
+
+        `held` are files still inside `settle`, not gone. `blocked` are paths (and subtree roots) the walk
+        could not read: unknown, not absent, so no `gone` may be inferred under them (a mirror pull with
+        delete would otherwise uninstall copies of files that merely could not be read).
+        """
         files = {}
         dirs = set()
         held = set()
+        blocked = set()
         fresh = False
         settle = self.options["settle"]
         now = time.time()
-        for root, dirnames, filenames in os.walk(self.directory):
+
+        def unreadable(exc):
+            where = exc.filename
+            if where:
+                blocked.add(os.fsencode(where))
+                self.note("cannot read " + decode(os.fsencode(where)) + ": " + (exc.strerror or str(exc)))
+
+        for root, dirnames, filenames in os.walk(self.directory, onerror=unreadable):
             keep = []
             for name in sorted(dirnames):
                 path = os.path.join(root, name)
@@ -386,6 +399,7 @@ class TreeWatcher(object):
                 try:
                     info = os.lstat(path)
                 except OSError as exc:
+                    blocked.add(path)
                     self.note("cannot read " + decode(path) + ": " + (exc.strerror or str(exc)))
                     continue
                 if not stat.S_ISREG(info.st_mode):
@@ -397,7 +411,7 @@ class TreeWatcher(object):
                     fresh = True
                     continue
                 files[path] = (info.st_size, info.st_mtime)
-        return files, dirs, held, fresh
+        return files, dirs, held, fresh, blocked
 
     def add_watches(self, dirs):
         """Watch each directory the walk found: inotify is not recursive, and the rescan covers a refused one."""
@@ -410,8 +424,16 @@ class TreeWatcher(object):
             if not inotify_add(self.inotify, path):
                 self.note("cannot watch " + decode(path) + " (its changes are picked up by the rescan)")
 
-    def report(self, files, dirs, held, started):
-        """Deliver one walk (files, dirs, gone, ready) and forget what it accounted for."""
+    def report(self, files, dirs, held, started, blocked=frozenset()):
+        """Deliver one walk (files, dirs, gone, ready) and forget what it accounted for.
+
+        A path under a `blocked` root was not seen because it could not be read, not because it is gone:
+        it stays in the expected state for the next walk that can read it.
+        """
+        separator = b"\\" if blocked and any(b"\\" in root for root in blocked) else b"/"
+
+        def suppressed(path):
+            return any(path == root or path.startswith(root + separator) for root in blocked)
         sent = 0
         skipped = 0
         entries = []
@@ -445,21 +467,21 @@ class TreeWatcher(object):
             self.output.send({"event": "dirs", "paths": new_dirs[index : index + TREE_CHUNK]})
         missing = set()
         for path in sorted(self.expected_files):
-            if path not in files and path not in held:
+            if path not in files and path not in held and not suppressed(path):
                 missing.add(path)
         for path in missing:
             del self.expected_files[path]
         for path in sorted(self.reported):
-            if path not in files and path not in held:
+            if path not in files and path not in held and not suppressed(path):
                 missing.add(path)
         for path in missing:
             self.reported.pop(path, None)
         missing_dirs = set()
         for path in sorted(self.expected_dirs):
-            if path not in dirs:
+            if path not in dirs and not suppressed(path):
                 missing_dirs.add(path)
         for path in sorted(self.reported_dirs):
-            if path not in dirs:
+            if path not in dirs and not suppressed(path):
                 missing_dirs.add(path)
         self.expected_dirs -= missing_dirs
         self.reported_dirs -= missing_dirs
@@ -511,9 +533,9 @@ class TreeWatcher(object):
                 time.sleep(pause)
             last_scan = time.monotonic()
             started = time.monotonic()
-            files, dirs, held, fresh = self.walk()
+            files, dirs, held, fresh, blocked = self.walk()
             self.add_watches(dirs)
-            self.report(files, dirs, held, started)
+            self.report(files, dirs, held, started, blocked)
             wait = min(interval, SETTLE_STEP) if fresh else interval
             wait = max(min(wait, heartbeat - (time.monotonic() - self.output.last)), 0.0)
             self.wait(self.inotify, wait)

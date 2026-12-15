@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -196,7 +197,24 @@ def migrate_legacy_dirs(
     for old, new, label in moves:
         try:
             new.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            shutil.move(str(old), str(new))
+            staging = new.parent / f".{new.name}.migrating"
+            # A leftover staging tree is incomplete by construction (a completed one is renamed away
+            # atomically), so discarding it and redoing the move is always safe; the old tree is intact.
+            if staging.is_symlink() or staging.is_file():
+                staging.unlink()
+            elif staging.exists():
+                shutil.rmtree(staging)
+            try:
+                os.replace(old, new)  # same filesystem: one atomic rename, crash lands either side
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise
+                # Across filesystems there is no atomic rename, so copy beside the target first and
+                # rename that: a crash mid-copy leaves the old tree whole and no partial target that
+                # a later run could mistake for a completed migration.
+                shutil.copytree(old, staging, symlinks=True)
+                os.replace(staging, new)
+                shutil.rmtree(old)
         except OSError as exc:
             raise PathError(
                 f"cannot move the old keepwatch {label} directory {old} to {new}: {exc.strerror or exc}; "

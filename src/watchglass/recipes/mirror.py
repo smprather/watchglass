@@ -13,7 +13,9 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import json
+import ntpath
 import os
+import posixpath
 import shlex
 import stat
 import time
@@ -22,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from watchglass.ctx import CommandFailed, Ctx, Unknown
+from watchglass.ctx import CheckpointCorrupt, CommandFailed, Ctx, Unknown
 from watchglass.recipes import Failures, file_budget
 from watchglass.recipes.pull import cleanup_parts
 from watchglass.remote import ssh_argv, ssh_run_argv, watcher_source
@@ -65,6 +67,20 @@ def ignored(name: str, patterns: Sequence[str]) -> bool:
 
 def _depth(path: str) -> int:
     return path.count("/")
+
+
+def _root(remote_dir: object) -> str:
+    """`remote_dir` as the watcher walks it: normalized, so `/data/../data` matches the paths it reports.
+
+    The watcher abspaths its dir (which also normpaths), so a root written with `..` or a trailing slash
+    must be normalized the same way here or no reported path ever matches it.
+    """
+    root = str(remote_dir).rstrip("/\\")
+    if not root:
+        return "/"
+    if "\\" in root and "/" not in root:
+        return ntpath.normpath(root)
+    return posixpath.normpath(root)
 
 
 def _changed(live: Sequence[float], state: Sequence[float], tolerance: float) -> bool:
@@ -111,7 +127,7 @@ def plan_pull(
     tolerance: float = TOLERANCE,
 ) -> Plan:
     """Diff the watcher's events against the checkpoint. Nothing is inferred from silence."""
-    root = remote_dir.rstrip("/")
+    root = _root(remote_dir)
     copy: set[str] = set()
     mkdir: set[str] = set()
     deleted: set[str] = set()
@@ -164,11 +180,24 @@ def as_document(files: Mapping[str, Sequence[float]], dirs: Iterable[str]) -> di
 
 
 def files_of(document: Mapping[str, Any]) -> dict[str, list[float]]:
-    return {str(path): [float(state[0]), float(state[1])] for path, state in (document.get("files") or {}).items()}
+    """The checkpoint's files. A wrong shape is CheckpointCorrupt, not an AttributeError in the worker."""
+    raw = document.get("files") or {}
+    if not isinstance(raw, Mapping):
+        raise CheckpointCorrupt(f"the mirror checkpoint's files must be an object, got {type(raw).__name__}")
+    files: dict[str, list[float]] = {}
+    for path, state in raw.items():
+        try:
+            files[str(path)] = [float(state[0]), float(state[1])]  # type: ignore[index]
+        except (TypeError, ValueError, IndexError, KeyError) as exc:
+            raise CheckpointCorrupt(f"the mirror checkpoint's entry for {path!r} is not a [size, mtime] pair") from exc
+    return files
 
 
 def dirs_of(document: Mapping[str, Any]) -> list[str]:
-    return [str(path) for path in (document.get("dirs") or [])]
+    raw = document.get("dirs") or []
+    if isinstance(raw, str) or not isinstance(raw, Sequence):
+        raise CheckpointCorrupt(f"the mirror checkpoint's dirs must be a list, got {type(raw).__name__}")
+    return [str(path) for path in raw]
 
 
 def walk_local(
@@ -250,7 +279,7 @@ def transfer_options(settings: Mapping[str, Any]) -> dict[str, Any]:
 
 def remote_root(settings: Mapping[str, Any]) -> str:
     """The remote tree's root as an absolute POSIX path (the watcher joins it with "/" too)."""
-    return str(settings["remote_dir"]).rstrip("/") or "/"
+    return _root(settings["remote_dir"])
 
 
 def remote_path(settings: Mapping[str, Any], relative: str, *, parent: bool = False) -> str:
@@ -337,7 +366,7 @@ def check_pull(ctx: Ctx) -> tuple[bool, dict[str, Any]]:
 
 def times_from(events: Iterable[Mapping[str, Any]], *, remote_dir: str) -> dict[str, float]:
     """The source mtime of every file a `files` event offers: what repairs a local mtime scp -p could not set."""
-    root = remote_dir.rstrip("/")
+    root = _root(remote_dir)
     times: dict[str, float] = {}
     for event in events:
         if event.get("event") != "files":
@@ -630,9 +659,10 @@ def on_true_push(ctx: Ctx) -> None:
 def on_true_pull(ctx: Ctx) -> None:
     """Pull the plan: create directories, copy each changed file (repairing its mtime), then delete.
 
-    Only a `gone` the watcher stated deletes anything, and only with `delete = true`; a `gone` path leaves the
-    checkpoint either way, so a reconnect does not report it again (spec 5.6). A file that fails is logged and
-    the rest of the plan carries on; its entry stays out of the checkpoint for the next poll to retry.
+    Only a `gone` the watcher stated deletes anything, and only with `delete = true`; with delete off a
+    `gone` path leaves the checkpoint either way (spec 5.6), but with delete on it leaves only once the
+    local copy is actually gone, as on the push side. A file that fails is logged and the rest of the plan
+    carries on; its entry stays out of the checkpoint for the next poll to retry.
     """
     settings = ctx.settings
     payload = ctx.payload if isinstance(ctx.payload, Mapping) else {}
@@ -691,21 +721,31 @@ def on_true_pull(ctx: Ctx) -> None:
         if plan.deleted:
             lost_dirs = [path for path in plan.deleted if path in dirs]
             lost_files = [path for path in plan.deleted if path not in lost_dirs]
-            for relative in plan.deleted:
-                files.pop(relative, None)
-                dirs.discard(relative)
             if settings["delete"]:
+                # Forgetting a path is only safe once the local copy is rid of it, as on the push side:
+                # a failed unlink stays in the checkpoint, so the next connect's walk reports it gone
+                # again and the deletion is retried instead of promoted as synced.
                 for relative in sorted(lost_files, key=lambda path: (-_depth(path), path)):
                     try:
                         (local / relative).unlink(missing_ok=True)
                     except OSError as exc:
                         failures.note(exc)
                         ctx.log.warning("cannot delete %s (%s)", local / relative, exc)
+                        continue
+                    files.pop(relative, None)
                 for relative in sorted(lost_dirs, key=lambda path: (-_depth(path), path)):
                     try:
                         (local / relative).rmdir()  # empty now, or it holds something that is not ours
+                    except FileNotFoundError:
+                        dirs.discard(relative)
                     except OSError:
-                        pass
+                        pass  # still holding files that are not ours: the checkpoint keeps it, retried later
+                    else:
+                        dirs.discard(relative)
+            else:
+                for relative in plan.deleted:
+                    files.pop(relative, None)
+                    dirs.discard(relative)
             promote()
         if pulled:
             cleanup_parts(ctx, local, settings["part_max_age"])

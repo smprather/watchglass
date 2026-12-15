@@ -47,7 +47,13 @@ class LogWriter:
         self._lock_path = path.parent / f".{path.name}.lock"
 
     def write(self, record: dict[str, Any]) -> None:
-        line = (json.dumps(record, ensure_ascii=False, default=str) + "\n").encode("utf-8")
+        text = json.dumps(record, ensure_ascii=False, default=str)
+        try:
+            line = (text + "\n").encode("utf-8")
+        except UnicodeEncodeError:
+            # A surrogateescape name in a field: the ASCII-escaped form loses nothing a reader cannot
+            # recover, and the record is still written instead of raising into the drain thread.
+            line = (json.dumps(record, ensure_ascii=True, default=str) + "\n").encode("utf-8")
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             with hold_lock(self._lock_path):

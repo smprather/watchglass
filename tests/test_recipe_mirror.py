@@ -421,6 +421,21 @@ def test_pull_deletes_gone_paths_and_the_directories_they_emptied(tmp_path):
     assert mirror.dirs_of(ctx.checkpoint("mirror").value) == []
 
 
+def test_a_pull_deletion_that_fails_stays_in_the_checkpoint(tmp_path):
+    """The push side already forgets a path only after its remote delete lands. The pull side popped
+    the checkpoint first, so a failed local unlink was promoted as synced and never retried."""
+    local = Path(pull_settings(tmp_path)["local_dir"])
+    (local / "b.txt").mkdir(parents=True)  # a directory where the file was: unlink must fail
+    events = [{"event": "gone", "paths": ["/tree/b.txt"]}]
+    ctx = FakeCtx(tmp_path, pull_settings(tmp_path, delete=True), events=events)
+    ctx.checkpoint("mirror").save(mirror.as_document({"b.txt": [1, 5.0]}, set()))
+    _, payload = mirror.check(ctx)
+    ctx.payload = payload
+    with pytest.raises(OSError):
+        mirror.on_true(ctx)
+    assert mirror.files_of(ctx.checkpoint("mirror").value) == {"b.txt": [1.0, 5.0]}
+
+
 def test_delete_off_forgets_a_gone_path_but_keeps_the_local_file(tmp_path):
     local = Path(pull_settings(tmp_path)["local_dir"])
     local.mkdir(parents=True, exist_ok=True)

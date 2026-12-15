@@ -12,7 +12,9 @@ import contextlib
 import errno
 import fnmatch
 import json
+import ntpath
 import os
+import posixpath
 import re
 import stat
 import subprocess
@@ -199,7 +201,14 @@ class Observer:
         now = time.time()
         self.last_event = now
         text = json.dumps(event, ensure_ascii=False, default=str)
-        if len(text.encode("utf-8")) <= EVENT_LOG_BYTES:
+        try:
+            encoded_size = len(text.encode("utf-8"))
+        except UnicodeEncodeError:
+            # A surrogateescape name cannot be logged as UTF-8; the ASCII-escaped form keeps this
+            # record (and emit) from raising before delivery is even attempted.
+            text = json.dumps(event, ensure_ascii=True, default=str)
+            encoded_size = len(text.encode("utf-8"))
+        if encoded_size <= EVENT_LOG_BYTES:
             fields: dict[str, Any] = {"data": event}
         else:
             fields = {"data_clipped": clip(text, EVENT_LOG_BYTES)[0]}
@@ -496,6 +505,7 @@ class FilesObserver(Observer):
         super().__init__(watch, config, deliver=deliver, sink=sink)
         self._reported: set[tuple[str, int, int]] = set()
         self._held: set[tuple[str, Version]] = set()  # settled without a matching marker
+        self._bad_names: set[str] = set()  # names that cannot be encoded as UTF-8, noted once each
 
     def _ignored(self, name: str) -> bool:
         return any(fnmatch.fnmatch(name, pattern) for pattern in self.config.ignore)
@@ -623,6 +633,24 @@ class FilesObserver(Observer):
             for path, info in sorted(found.items()):
                 key = (info.st_size, info.st_mtime_ns)
                 current.add((path, *key))
+                try:
+                    path.encode("utf-8")
+                except UnicodeEncodeError:
+                    # The remote watcher skips just the bad name and notes it once; a files event or
+                    # a log record could not encode this name either, and raising here used to mark
+                    # it reported and lose it (and the observer thread) silently.
+                    if path not in self._bad_names:
+                        self._bad_names.add(path)
+                        self._sink(
+                            make_record(
+                                "observer.output",
+                                level="WARNING",
+                                **self._tag(),
+                                stream="skip",
+                                text=f"skipping a name that is not UTF-8: {path!r}",
+                            )
+                        )
+                    continue
                 if (path, *key) in self._reported:
                     continue
                 marker = self._marker_version(path)
@@ -826,15 +854,27 @@ class RemoteTreeObserver(RemoteFilesObserver):
             return empty
         if not isinstance(document, dict):
             return empty
+        files_doc = document.get("files") or {}
+        dirs_doc = document.get("dirs") or []
+        if not isinstance(files_doc, Mapping) or isinstance(dirs_doc, str) or not isinstance(dirs_doc, (list, tuple)):
+            # Valid JSON, wrong shape: `.items()` used to raise AttributeError in the service thread
+            # on every sync. One line, then the same empty expected state as an unreadable checkpoint.
+            self._output.line(f"checkpoint {self._checkpoint} has the wrong shape; treating its expected state as empty")
+            return empty
         directory = str(self.config.dir or "")
+        # The watcher walks the normalized (abspath) dir; match it here or expected paths never align.
+        if "\\" in directory and "/" not in directory:
+            directory = ntpath.normpath(directory.rstrip("\\") or "\\")
+        elif directory:
+            directory = posixpath.normpath(directory.rstrip("/") or "/")
         entries = []
-        for path, state in sorted((document.get("files") or {}).items()):
+        for path, state in sorted(files_doc.items()):
             try:
                 size, mtime = state
                 entries.append({"path": _remote_path(directory, str(path)), "size": int(size), "mtime": float(mtime)})
             except (TypeError, ValueError):
                 continue
-        dirs = [_remote_path(directory, str(path)) for path in (document.get("dirs") or [])]
+        dirs = [_remote_path(directory, str(path)) for path in dirs_doc if isinstance(path, str)]
         return {"expected_files": entries, "expected_dirs": dirs}
 
     def run_once(self) -> None:

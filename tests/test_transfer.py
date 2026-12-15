@@ -343,6 +343,25 @@ def test_push_publishes_the_source_and_destination(tmp_path, monkeypatch):
     assert seen[0]["dest"] == "u@h:in/a.bin"
 
 
+def test_a_file_changed_during_push_is_not_marked(tmp_path, monkeypatch):
+    """push hashed the local file after uploading, so bytes appended mid-upload got a marker for
+    different content than was sent (and push-with-delete could then unlink the newer bytes)."""
+    monkeypatch.setenv("WATCHGLASS_RUN_DIR", str(tmp_path))
+    local = tmp_path / "a.bin"
+    local.write_bytes(b"data")
+    copied = []
+
+    def fake_copy(source, destination, *, options=None, report=None, warn=None, on_output=None):
+        copied.append(source.name)
+        if source == local:
+            local.write_bytes(b"data-plus-more")
+
+    monkeypatch.setattr(transfer, "copy", fake_copy)
+    with pytest.raises(transfer.TransferFailed, match="changed while"):
+        transfer.push(local, "u@h:in/")
+    assert copied == ["a.bin"]  # the upload happened; no marker copy was attempted
+
+
 def test_conpty_needs_windows_and_a_password_variable(monkeypatch):
     """password_mode = "conpty" is refused where it cannot work, with a message that says why (issue 6)."""
     monkeypatch.setattr(transfer.platform, "IS_WINDOWS", False)

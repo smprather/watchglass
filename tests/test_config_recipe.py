@@ -120,6 +120,17 @@ def test_mirror_pull_gets_the_tree_observer(make_watch):
     assert observer.skip_checkpoint == "mirror" and observer.ignore == (".git",)
 
 
+@pytest.mark.parametrize("remote_dir", ["~/data/tree", "data/tree", "."])
+def test_mirror_pull_needs_an_absolute_remote_dir(make_watch, remote_dir):
+    """The watcher expands `~` on the remote host, so its absolute paths could never match a tilde
+    root here and every event was silently dropped. Refuse it at load time instead."""
+    found = problems(
+        make_watch,
+        MIRROR.replace('direction = "push"', 'direction = "pull"').replace('"/data/tree"', f'"{remote_dir}"'),
+    )
+    assert any("absolute" in problem for problem in found), remote_dir
+
+
 def test_mirror_requires_its_settings(make_watch):
     found = problems(make_watch, 'recipe = "mirror"\n[settings]\ndirection = "push"\n')
     assert any("needs 'remote' in [settings]" in problem for problem in found)

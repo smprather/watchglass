@@ -94,6 +94,50 @@ def test_tree_mode_never_emits_a_name_watchglass_cannot_encode(capsys):
     assert capsys.readouterr().err.count("not UTF-8") == 1
 
 
+def test_an_unreadable_subtree_is_never_reported_gone(tmp_path):
+    """A walk that did not finish must not delete: its files are unknown, not absent."""
+    import os
+    import time
+
+    import pytest
+
+    if os.name == "nt":
+        pytest.skip("chmod does not make a directory unreadable on Windows")
+
+    module = _load_watcher()
+    (tmp_path / "secret").mkdir()
+    (tmp_path / "secret" / "b.txt").write_text("x", encoding="ascii")
+    (tmp_path / "a.txt").write_text("x", encoding="ascii")
+    sent = []
+
+    class Output:
+        def send(self, message):
+            sent.append(message)
+
+    watcher = module.TreeWatcher(
+        {
+            "dir": str(tmp_path),
+            "expected_files": [
+                {"path": str(tmp_path / "a.txt"), "size": 1, "mtime": 1.0},
+                {"path": str(tmp_path / "secret" / "b.txt"), "size": 1, "mtime": 1.0},
+            ],
+            "expected_dirs": [str(tmp_path / "secret")],
+            "settle": 0.0,
+            "ignore": [],
+        },
+        Output(),
+    )
+    secret = tmp_path / "secret"
+    os.chmod(secret, 0)
+    try:
+        files, dirs, held, fresh, *rest = watcher.walk()
+        watcher.report(files, dirs, held, time.monotonic(), *rest)
+    finally:
+        os.chmod(secret, 0o700)
+    gone = [path for event in sent if event.get("event") == "gone" for path in event["paths"]]
+    assert not any("secret" in path for path in gone), gone
+
+
 def test_tree_mode_never_emits_an_unencodable_directory_or_gone_path(capsys):
     import time
 

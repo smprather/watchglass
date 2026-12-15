@@ -1109,10 +1109,16 @@ def push(
     if not directory.remote:
         raise ValueError(f"push needs a remote directory (user@host:dir), got {directory.scp_arg()!r}")
     target = directory.child(local.name)
-    try:
-        size = local.stat().st_size
-    except OSError:
-        size = None
+
+    def signature() -> tuple[int, int] | None:
+        try:
+            info = local.stat()
+        except OSError:
+            return None
+        return (info.st_size, info.st_mtime_ns)
+
+    before = signature()
+    size = before[0] if before is not None else None
     with _activity(  # status.json and the TUI read this
         name=local.name, size=size, source=str(local), dest=target.scp_arg()
     ):
@@ -1137,6 +1143,11 @@ def push(
             if warn is not None:
                 warn(f"continuing that partial {local.name} with sftp (its marker still verifies the result)")
             _sftp_reput(local, target, options, report)
+        if before is not None and signature() != before:
+            # The bytes that landed are not a coherent snapshot of the file now beside us: hashing it
+            # for the marker would vouch for different content than was sent, and a push with
+            # after=delete would then remove the newer bytes. Fail like the mirror's resumable push.
+            raise TransferFailed(f"{local.name} changed while it was being pushed; the next poll pushes it again")
         if marker == "none":
             return target.scp_arg()
         with tempfile.TemporaryDirectory(prefix="watchglass-marker-") as work:

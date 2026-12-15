@@ -27,7 +27,15 @@ def parse_duration(value: object) -> float:
             raise DurationError(f"duration must be a finite number, got {value!r}")
         if value < 0:
             raise DurationError(f"duration must not be negative, got {value!r}")
-        return float(value)
+        try:
+            number = float(value)
+        except OverflowError:
+            # A huge TOML integer parses fine and then overflows float(); like the string form below,
+            # that is an absurd duration, not an exception escaping load_watch_config every tick.
+            raise DurationError(f"duration {value!r} is too large") from None
+        if not math.isfinite(number):
+            raise DurationError(f"duration {value!r} is too large")
+        return number
     text = value.strip().lower()
     if text.isdigit():
         raise DurationError(

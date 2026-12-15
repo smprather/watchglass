@@ -457,7 +457,7 @@ RECIPE_SETTINGS: dict[str, tuple[Key, ...]] = {
     "mirror": (
         Key("direction", "str", None, "Required. `push`: `local_dir` is the source and `remote:remote_dir` the destination; `pull`: the reverse."),
         Key("remote", "str", None, "Required. The other side's host: `user@host` or a Host alias from ~/.ssh/config."),
-        Key("remote_dir", "str", None, "Required. The directory on `remote` (`~` and relative paths start at the remote home)."),
+        Key("remote_dir", "str", None, "Required. The directory on `remote` (`~` and relative paths start at the remote home; a mirror pull must give it absolutely, because the watcher reports absolute paths the plan is matched against)."),
         Key(
             "local_dir",
             "str",
@@ -673,6 +673,21 @@ def _recipe_settings(collector: _Collector, recipe: str, raw: Mapping[str, Any],
                 "resume = true needs checksum = true: continuing a partial file is safe only when the result is "
                 "verified",
                 key="resume",
+                table="settings",
+                topic="recipes",
+            )
+    if recipe == "mirror" and values["direction"] == "pull" and values["remote_dir"]:
+        remote_dir = str(values["remote_dir"])
+        absolute = (
+            remote_dir.startswith(("/", "\\"))
+            or re.match(r"[A-Za-z]:[\\/]", remote_dir) is not None
+        )
+        if not absolute:
+            collector.add(
+                f"'remote_dir' must be an absolute path for direction = \"pull\", got {remote_dir!r}: the tree "
+                "watcher expands `~` and relative paths on the remote host and reports absolute paths, which "
+                "a non-absolute root here could never match (every event would be silently dropped)",
+                key="remote_dir",
                 table="settings",
                 topic="recipes",
             )

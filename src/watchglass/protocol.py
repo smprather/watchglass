@@ -11,7 +11,11 @@ MAX_PAYLOAD_BYTES = 1024 * 1024
 
 
 def encode(message: dict[str, Any]) -> bytes:
-    return (json.dumps(message, ensure_ascii=False, separators=(",", ":"), default=str) + "\n").encode("utf-8")
+    text = json.dumps(message, ensure_ascii=False, separators=(",", ":"), default=str)
+    try:
+        return (text + "\n").encode("utf-8")
+    except UnicodeEncodeError:
+        return (json.dumps(message, ensure_ascii=True, separators=(",", ":"), default=str) + "\n").encode("utf-8")
 
 
 def decode_lines(data: bytes) -> tuple[list[dict[str, Any]], list[str]]:
