@@ -9,6 +9,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -86,6 +87,9 @@ class Paths:
 
     def alert_file(self, watch: str) -> Path:
         return self.watch_state_dir(watch) / "alerts.json"
+
+    def watch_state_file(self, watch: str) -> Path:
+        return self.watch_state_dir(watch) / "watch-state.json"
 
     def watch_lock(self, watch: str) -> Path:
         return self.state_home / "locks" / f"{watch}.lock"
@@ -261,6 +265,25 @@ def remove_stale_process_dirs(paths: Paths, alive: Callable[[int], bool] = pid_a
     return sorted(removed)
 
 
+def quarantine(path: Path) -> Path | None:
+    """Move a corrupt file aside as `<name>.corrupt-<timestamp>`, keeping its bytes for recovery.
+
+    Returns the new path, or None when the move failed (the caller then proceeds as if the
+    corrupt file were simply replaced). Shared by the alert store and ctx's ledger/checkpoint.
+    """
+    stamp = int(time.time())
+    target = path.parent / f"{path.name}.corrupt-{stamp}"
+    suffix = 0
+    while target.exists():
+        suffix += 1
+        target = path.parent / f"{path.name}.corrupt-{stamp}-{suffix}"
+    try:
+        path.replace(target)
+    except OSError:
+        return None
+    return target
+
+
 def write_json_atomic(path: Path, document: Any) -> None:
     """Write JSON so readers see either the old file or the complete new one, and it is on disk before the rename.
 
@@ -276,6 +299,7 @@ def write_json_atomic(path: Path, document: Any) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         platform.replace(temp, path)
+        platform.fsync_parent(path.parent)  # the rename itself must survive a crash, not just the bytes
     except BaseException:
         Path(temp).unlink(missing_ok=True)
         raise

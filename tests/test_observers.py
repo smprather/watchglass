@@ -181,6 +181,26 @@ def test_heartbeat_timeout_restarts_a_silent_program(make_watch, xdg):
     assert "heartbeat_timeout" in kinds(records, "observer.stopped")[0]["reason"]
 
 
+STDERR_BEATER = """
+import sys, time
+while True:
+    print("tick", file=sys.stderr, flush=True)
+    time.sleep(0.2)
+"""
+
+
+def test_stderr_progress_counts_as_liveness(make_watch, xdg):
+    """Only stdout lines reset the heartbeat, so a program reporting progress on stderr was
+    killed and restarted every heartbeat_timeout despite printing constantly."""
+    observer, events, records = command_observer(make_watch, xdg, STDERR_BEATER, extra="heartbeat_timeout = '1s'\n")
+    observer.start()
+    try:
+        time.sleep(2.5)
+        assert not kinds(records, "observer.stopped")
+    finally:
+        stop(observer)
+
+
 def test_heartbeats_keep_a_program_alive_and_are_not_delivered(make_watch, xdg):
     observer, events, records = command_observer(make_watch, xdg, BEATER, extra="heartbeat_timeout = '1s'\n")
     observer.start()

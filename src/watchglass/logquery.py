@@ -57,8 +57,8 @@ def parse_when(text: str, now: datetime | None = None) -> datetime:
     now = now or datetime.now().astimezone()
     try:
         return now - timedelta(seconds=parse_duration(text))
-    except DurationError:
-        pass
+    except (DurationError, OverflowError):
+        pass  # an absurd duration overflows timedelta too: fall through to the clean ValueError
     try:
         value = datetime.fromisoformat(text)
     except ValueError:

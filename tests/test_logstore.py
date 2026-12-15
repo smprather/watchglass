@@ -9,6 +9,42 @@ import pytest
 from watchglass.logstore import LogWriter, QueueSink, fan_out, level_filter, make_record
 
 
+def test_queue_sink_is_bounded_and_counts_drops(capsys):
+    """A stalled log disk used to grow the unbounded queue (and service memory) without limit."""
+    release = threading.Event()
+    seen = []
+
+    def sink(record):
+        release.wait(30)
+        seen.append(record)
+
+    queue_sink = QueueSink(sink, maxsize=5)
+    try:
+        for index in range(20):
+            queue_sink({"n": index})  # must not block, however slow the sink is
+        assert queue_sink.dropped >= 10
+        assert "dropping" in capsys.readouterr().err
+    finally:
+        release.set()
+        queue_sink.close(timeout=5)
+
+
+def test_queue_sink_close_warns_when_records_are_stranded(capsys):
+    release = threading.Event()
+
+    def sink(record):
+        release.wait(30)
+
+    queue_sink = QueueSink(sink, maxsize=5)
+    for index in range(3):
+        queue_sink({"n": index})
+    start = _time.monotonic()
+    queue_sink.close(timeout=0.5)
+    assert _time.monotonic() - start < 5  # did not wait for the stuck sink
+    assert "still queued" in capsys.readouterr().err
+    release.set()
+
+
 def test_make_record():
     record = make_record("poll.start", watch="w", poll_id="p1")
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}[+-]\d\d:\d\d", record["ts"])

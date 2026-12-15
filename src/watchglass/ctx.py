@@ -13,15 +13,17 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import IO, TYPE_CHECKING, Any, cast
 
 from watchglass import platform
 from watchglass.alertstore import record_alert_file
 from watchglass.durations import parse_duration
+from watchglass.paths import quarantine
 from watchglass.protocol import clip
 from watchglass.rejections import rejection_reason
 
@@ -98,6 +100,28 @@ def as_text(value: str | bytes | None) -> str:
     return value
 
 
+def _bak_path(path: Path) -> Path:
+    return path.parent / (path.name + ".bak")
+
+
+def _write_bak(path: Path) -> None:
+    """Copy the current file to `<name>.bak` (the last good generation) before a save replaces it.
+
+    Best effort: a failed backup never fails the save itself. A corrupt main file then recovers
+    from the backup instead of raising forever, with the corrupt bytes quarantined beside it.
+    """
+    if not path.is_file():
+        return
+    bak = _bak_path(path)
+    temp = path.parent / f".{bak.name}.tmp"
+    try:
+        temp.write_bytes(path.read_bytes())
+        platform.replace(temp, bak)
+    except OSError:
+        with contextlib.suppress(FileNotFoundError):
+            temp.unlink()
+
+
 class Ledger:
     """A persistent set of string keys, each stamped with the time it was added.
 
@@ -119,12 +143,28 @@ class Ledger:
 
     def _load(self) -> dict[str, float]:
         try:
-            text = self.path.read_text(encoding="utf-8")
+            return self._read_entries(self.path)
+        except LedgerCorrupt as first:
+            # A corrupt main file recovers its last good generation when there is one; the corrupt
+            # bytes are quarantined for manual recovery instead of raising on every poll forever.
+            bak = _bak_path(self.path)
+            if not bak.exists():
+                raise first
+            try:
+                recovered = self._read_entries(bak)
+            except LedgerCorrupt:
+                raise first from None
+            quarantine(self.path)
+            return recovered
+
+    def _read_entries(self, path: Path) -> dict[str, float]:
+        try:
+            text = path.read_text(encoding="utf-8")
         except FileNotFoundError:
             return {}
         except OSError as exc:  # permissions, a directory in its place, EIO: docs promise LedgerCorrupt
             raise LedgerCorrupt(
-                f"ledger file {self.path} is unreadable ({exc.strerror or exc}); "
+                f"ledger file {path} is unreadable ({exc.strerror or exc}); "
                 "fix its permissions, or delete it to start with an empty ledger"
             ) from exc
         try:
@@ -132,7 +172,7 @@ class Ledger:
             return {str(key): float(stamp) for key, stamp in entries.items()}
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             raise LedgerCorrupt(
-                f"ledger file {self.path} is unreadable ({type(exc).__name__}: {exc}); "
+                f"ledger file {path} is unreadable ({type(exc).__name__}: {exc}); "
                 "fix it, or delete it to start with an empty ledger"
             ) from exc
 
@@ -206,6 +246,7 @@ class Ledger:
     def _save(self) -> None:
         self._entries = dict(self._live())
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _write_bak(self.path)  # the generation being replaced becomes the recovery backup
         fd, temp = tempfile.mkstemp(dir=self.path.parent, prefix=f".{self.path.name}.")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -213,6 +254,7 @@ class Ledger:
                 handle.flush()
                 os.fsync(handle.fileno())
             platform.replace(temp, self.path)
+            platform.fsync_parent(self.path.parent)
         except BaseException:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(temp)
@@ -236,19 +278,33 @@ class Checkpoint:
 
     def _load(self) -> Any:
         try:
-            text = self.path.read_text(encoding="utf-8")
+            return self._read_value(self.path)
+        except CheckpointCorrupt as first:
+            bak = _bak_path(self.path)
+            if not bak.exists():
+                raise first
+            try:
+                recovered = self._read_value(bak)
+            except CheckpointCorrupt:
+                raise first from None
+            quarantine(self.path)
+            return recovered
+
+    def _read_value(self, path: Path) -> Any:
+        try:
+            text = path.read_text(encoding="utf-8")
         except FileNotFoundError:
             return None
         except OSError as exc:  # as for a ledger: docs promise CheckpointCorrupt, not a bare OSError
             raise CheckpointCorrupt(
-                f"checkpoint file {self.path} is unreadable ({exc.strerror or exc}); "
+                f"checkpoint file {path} is unreadable ({exc.strerror or exc}); "
                 "fix its permissions, or delete it to start with no checkpoint"
             ) from exc
         try:
             return json.loads(text)
         except ValueError as exc:
             raise CheckpointCorrupt(
-                f"checkpoint file {self.path} is unreadable ({type(exc).__name__}: {exc}); "
+                f"checkpoint file {path} is unreadable ({type(exc).__name__}: {exc}); "
                 "fix it, or delete it to start with no checkpoint"
             ) from exc
 
@@ -256,6 +312,7 @@ class Checkpoint:
         """Replace the document and save it immediately (JSON; the whole file is rewritten)."""
         self._check_writable()
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _write_bak(self.path)
         fd, temp = tempfile.mkstemp(dir=self.path.parent, prefix=f".{self.path.name}.")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -263,6 +320,7 @@ class Checkpoint:
                 handle.flush()
                 os.fsync(handle.fileno())
             platform.replace(temp, self.path)
+            platform.fsync_parent(self.path.parent)
         except BaseException:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(temp)
@@ -270,9 +328,11 @@ class Checkpoint:
         self.value = document
 
     def clear(self) -> None:
-        """Forget the checkpoint (delete its file)."""
+        """Forget the checkpoint (delete its file and its recovery backup)."""
         self._check_writable()
         self.path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            _bak_path(self.path).unlink(missing_ok=True)
         self.value = None
 
     def _check_writable(self) -> None:
@@ -387,25 +447,74 @@ class Ctx:
         remaining = self._remaining()
         limit = remaining if timeout is None else min(timeout, remaining)
         started = time.monotonic()
+        full_argv = (
+            platform.shell_argv(args, self._shell)
+            if isinstance(args, str)
+            else platform.command_argv(args, Path(cwd) if cwd is not None else self.watch_dir)
+        )
+        process = platform.start_process(
+            full_argv,
+            cwd=cwd if cwd is not None else self.watch_dir,
+            env={**os.environ, **(env or {})},
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        # Output streams through capped readers (never buffered whole in memory), stdin is written
+        # on its own thread, and a timeout stops the whole process tree, not just the direct child.
+        out = platform.CappedPipeReader(cast(IO[bytes], process.popen.stdout), self._capture_bytes)
+        err = platform.CappedPipeReader(cast(IO[bytes], process.popen.stderr), self._capture_bytes)
+        out.start()
+        err.start()
+        writer: threading.Thread | None = None
+        if input is not None:
+            payload = input.encode("utf-8") if isinstance(input, str) else input
+
+            def feed() -> None:
+                try:
+                    cast(IO[bytes], process.popen.stdin).write(payload)
+                except (BrokenPipeError, OSError):
+                    pass
+                finally:
+                    with contextlib.suppress(OSError):
+                        cast(IO[bytes], process.popen.stdin).close()
+
+            writer = threading.Thread(target=feed, daemon=True)
+            writer.start()
+        else:
+            with contextlib.suppress(OSError):
+                cast(IO[bytes], process.popen.stdin).close()
+        timed_out = False
         try:
-            completed = subprocess.run(
-                platform.shell_argv(args, self._shell)
-                if isinstance(args, str)
-                else platform.command_argv(args, Path(cwd) if cwd is not None else self.watch_dir),
-                input=input,
-                stdin=subprocess.DEVNULL if input is None else None,
-                capture_output=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=limit,
-                env={**os.environ, **(env or {})},
-                cwd=cwd if cwd is not None else self.watch_dir,
-                creationflags=platform.NO_WINDOW,
-            )
-        except subprocess.TimeoutExpired as exc:
-            self._report(args, shell, None, True, time.monotonic() - started, as_text(exc.stdout), as_text(exc.stderr))
-            raise
-        self._report(args, shell, completed.returncode, False, time.monotonic() - started, completed.stdout, completed.stderr)
+            process.popen.wait(timeout=max(limit, 0.0))
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            process.terminate()
+            try:
+                process.popen.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    process.popen.wait(timeout=2.0)
+        for reader in (out, err):
+            reader.join(timeout=2.0)
+        if writer is not None:
+            writer.join(timeout=2.0)
+        stdout, _ = out.text()
+        stderr, _ = err.text()
+        returncode = process.popen.returncode
+        if returncode is None:
+            # Still alive after SIGKILL and a bounded wait (uninterruptible sleep): report a
+            # synthetic timeout exit instead of hanging or fabricating a signal death.
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.popen.wait(timeout=10.0)
+            returncode = process.popen.returncode
+        self._report(args, shell, returncode, timed_out, time.monotonic() - started, stdout, stderr)
+        if timed_out:
+            raise subprocess.TimeoutExpired(args, limit, output=stdout, stderr=stderr)
+        if returncode is None:
+            raise CommandFailed(args, 124, stderr or "process did not exit after being killed")
+        completed = subprocess.CompletedProcess(full_argv, returncode, stdout=stdout, stderr=stderr)
         if check and completed.returncode != 0:
             raise CommandFailed(args, completed.returncode, completed.stderr)
         return completed
@@ -478,7 +587,13 @@ class Ctx:
         if not LEDGER_NAME.fullmatch(name):
             raise ValueError(f"invalid ledger name {name!r}: use letters, digits, '_', '.', '-'")
         seconds = None if expire is None else parse_duration(expire)
-        return Ledger(ledger_file(self._data_dir, name), expire=seconds, writable=self.hook != "check")
+        # One live instance per name in this ctx: two handles with separate snapshots used to lose
+        # each other's adds on the second save (the last wholesale overwrite wins).
+        cache: dict[tuple[str, float | None], Ledger] = self.__dict__.setdefault("_ledgers", {})
+        key = (name, seconds)
+        if key not in cache:
+            cache[key] = Ledger(ledger_file(self._data_dir, name), expire=seconds, writable=self.hook != "check")
+        return cache[key]
 
     def checkpoint(self, name: str) -> Checkpoint:
         """Open the persistent checkpoint `name` (letters, digits, '_', '.', '-').
@@ -489,7 +604,10 @@ class Ctx:
         """
         if not LEDGER_NAME.fullmatch(name):
             raise ValueError(f"invalid checkpoint name {name!r}: use letters, digits, '_', '.', '-'")
-        return Checkpoint(checkpoint_file(self._data_dir, name), writable=self.hook != "check")
+        cache: dict[str, Checkpoint] = self.__dict__.setdefault("_checkpoints", {})
+        if name not in cache:
+            cache[name] = Checkpoint(checkpoint_file(self._data_dir, name), writable=self.hook != "check")
+        return cache[name]
 
     def file_key(self, path: str | os.PathLike[str]) -> str:
         """"<absolute path>|<size>|<mtime_ns>": a new file reusing a name gets a new key."""
@@ -499,7 +617,10 @@ class Ctx:
 
     def glob(self, pattern: str) -> list[Path]:
         """Sorted glob matches; expands ~. Relative patterns are relative to watch_dir."""
-        return sorted(Path(match) for match in _glob.glob(os.path.expanduser(pattern)))
+        expanded = os.path.expanduser(pattern)
+        if os.path.isabs(expanded):
+            return sorted(Path(match) for match in _glob.glob(expanded))
+        return sorted(self.watch_dir.glob(expanded))
 
     def unchanged_for(self, path: str | os.PathLike[str], duration: str | float) -> bool:
         """True when nothing has written to the file for `duration`; False if it does not exist."""

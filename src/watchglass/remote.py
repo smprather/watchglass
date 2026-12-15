@@ -31,7 +31,53 @@ SSH_DEFAULTS = (
     "ControlMaster=no",
     "-o",
     "ControlPath=none",
+    # Host-key checking stays strict even if the user's own ssh config says otherwise: under
+    # BatchMode=yes an `ask` policy could never answer anyway, and user ssh_options cannot weaken
+    # this (ssh_option_problem rejects a non-yes StrictHostKeyChecking there).
+    "-o",
+    "StrictHostKeyChecking=yes",
 )
+
+# Options a watch config may not smuggle into ssh_options: ssh keeps the first value and user options
+# come before SSH_DEFAULTS, so these could silently disable host-key checking or execute a local
+# command at poll time. Deliberately allowed: ProxyJump (the documented bastion path; the jump host's
+# and target's keys are still verified) and -F (ssh reads the user's own config by default anyway).
+_FORBIDDEN_SSH_OPTIONS = {
+    "userknownhostsfile": "redirects where host keys are trusted from (use known_hosts = ... instead)",
+    "globalknownhostsfile": "redirects where host keys are trusted from (use known_hosts = ... instead)",
+    "proxycommand": "runs a local command at poll time (use ProxyJump for a bastion)",
+    "localcommand": "runs a local command at poll time",
+    "securitykeyprovider": "loads a helper program ssh executes",
+    "pkcs11provider": "loads a shared library into ssh",
+}
+
+
+def ssh_option_problem(options: Sequence[str]) -> str | None:
+    """Why these user ssh_options are refused, or None when they are safe to pass to ssh/scp."""
+    index = 0
+    while index < len(options):
+        token = options[index]
+        if token == "-E":
+            return "-E (ssh's own log file) grows without bound behind a wedged connection; watchglass logs ssh failures itself"
+        pair = None
+        if token == "-o" and index + 1 < len(options):
+            pair = options[index + 1]
+            index += 1
+        elif token.startswith("-o") and len(token) > 2:
+            pair = token[2:]
+        if pair:
+            key, _, value = pair.partition("=")
+            lowered = key.strip().lower()
+            if lowered in _FORBIDDEN_SSH_OPTIONS:
+                return f"{key} {_FORBIDDEN_SSH_OPTIONS[lowered]}"
+            if lowered == "stricthostkeychecking" and value.strip().lower() not in ("yes", "true", "on", "1", ""):
+                return f"{key}={value} disables host-key checking (that is what known_hosts = ... is for)"
+            if lowered == "permitlocalcommand" and value.strip().lower() not in ("no", "false", "off", "0", ""):
+                return f"{key}={value} allows LocalCommand execution"
+            if lowered == "updatehostkeys" and value.strip().lower() not in ("no", "false", "off", "0", ""):
+                return f"{key}={value} rewrites the user's known_hosts with unverified keys"
+        index += 1
+    return None
 
 
 def _ssh_base(

@@ -26,6 +26,21 @@ def server(tmp_path):
     running.stop()
 
 
+@pytest.mark.posix_only
+def test_a_symlink_in_the_staging_dir_is_not_pushed(tmp_path):
+    """settled_files followed symlinks (stat/is_file) while mirror's walk skips them: a link in a
+    producer-writable staging tree uploaded whatever readable file it pointed at."""
+    from watchglass.recipes.push import settled_files
+
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    real = staged(tmp_path)
+    link = stage / "link.tar.gz"
+    link.symlink_to(real)
+    settings = {"local_dir": str(stage), "pattern": "*.tar.gz", "ignore": [], "settle": 0}
+    assert [path.name for path in settled_files(settings)] == ["c.tar.gz"]
+
+
 def staged(tmp_path, name="c.tar.gz", data=b"payload"):
     stage = tmp_path / "stage"
     stage.mkdir(exist_ok=True)

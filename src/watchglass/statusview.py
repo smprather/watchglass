@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -12,8 +11,11 @@ from watchglass.alertstore import alert_summary, read_alerts
 from watchglass.config import Discovery
 from watchglass.durations import format_duration
 from watchglass.locks import probe_lock
+from watchglass.offline import epoch as _epoch
 from watchglass.offline import read_offline
 from watchglass.paths import Paths, pid_alive
+from watchglass.statusdoc import FORMAT as STATUS_FORMAT
+from watchglass.statusdoc import StatusDocument
 
 
 def local_service_running(paths: Paths) -> bool:
@@ -84,6 +86,14 @@ def orphaned_state(paths: Paths, discovery: Discovery) -> list[str]:
 def collect_status(paths: Paths, discovery: Discovery, names: list[str]) -> dict[str, Any]:
     running = service_running(paths)
     saved = (read_status(paths) or {}) if running else {}
+    problems = [str(problem) for problem in discovery.problems]
+    if saved and StatusDocument.from_dict(saved) is None:
+        # A newer service wrote this file: an older watchglass must not guess at its meaning.
+        problems.append(
+            f"status.json uses format {StatusDocument.format_of(saved)}, newer than this watchglass "
+            f"understands (format {STATUS_FORMAT}); upgrade watchglass to read it"
+        )
+        saved = {}
     saved_watches = saved.get("watches", {})
     watches = {}
     for name in names or list(discovery.watches):
@@ -101,16 +111,9 @@ def collect_status(paths: Paths, discovery: Discovery, names: list[str]) -> dict
         "service": service,
         "watches": watches,
         "invalid_watches": saved.get("invalid_watches", {}),
-        "problems": [str(problem) for problem in discovery.problems],
+        "problems": problems,
         "orphaned_state": orphaned_state(paths, discovery),
     }
-
-
-def _epoch(value: Any) -> float | None:
-    try:
-        return datetime.fromisoformat(str(value)).timestamp()
-    except ValueError:
-        return None
 
 
 def _ago(value: Any, now: float) -> str:

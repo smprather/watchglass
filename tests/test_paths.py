@@ -56,6 +56,20 @@ def test_derived_paths():
 
 
 @pytest.mark.posix_only
+def test_atomic_writes_fsync_the_parent_directory(tmp_path, monkeypatch):
+    """The temp file was fsynced but never its directory, so the rename itself could vanish on
+    power loss (offline.json reverting to absent, a ledger to prior contents)."""
+    from watchglass import platform
+    from watchglass.paths import write_json_atomic
+
+    calls = []
+    monkeypatch.setattr(platform, "fsync_parent", lambda path: calls.append(path), raising=False)
+    target = tmp_path / "sub" / "state.json"
+    write_json_atomic(target, {"a": 1})
+    assert calls == [target.parent]
+    assert target.read_text(encoding="utf-8")
+
+
 def test_ensure_private_dir_creates_mode_700(tmp_path):
     target = tmp_path / "a" / "b"
     ensure_private_dir(target)

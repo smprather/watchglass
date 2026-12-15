@@ -1,5 +1,7 @@
 import json
+import threading
 
+from watchglass import alertstore as alertstore_module
 from watchglass.alertstore import (
     MAX_ALERTS,
     alert_key,
@@ -8,6 +10,43 @@ from watchglass.alertstore import (
     read_alerts,
     record_alert,
 )
+
+
+def test_a_corrupt_file_is_quarantined_before_the_next_record(xdg):
+    """The next record used to overwrite a corrupt alerts.json with just the synthetic alert,
+    discarding every original. The corrupt bytes are kept beside it for manual recovery instead."""
+    path = xdg.alert_file("w")
+    path.parent.mkdir(parents=True)
+    path.write_text("{oops")
+    record_alert(xdg, "w", "fresh failure", now=1_000_002)
+    assert [alert.message for alert in read_alerts(xdg, "w")] == ["fresh failure"]
+    quarantined = sorted(path.parent.glob("alerts.json.corrupt-*"))
+    assert [item.read_text() for item in quarantined] == ["{oops"]
+
+
+def test_concurrent_records_do_not_lose_each_other(xdg, monkeypatch):
+    """record and clear used to read-modify-write with no lock: two writers that both read the old
+    list before either writes lose one alert. The barrier forces exactly that interleaving."""
+    real_write = alertstore_module.write_json_atomic
+    barrier = threading.Barrier(2)
+
+    def interleaved_write(path, document):
+        try:
+            barrier.wait(timeout=3)
+        except threading.BrokenBarrierError:
+            pass
+        return real_write(path, document)
+
+    monkeypatch.setattr(alertstore_module, "write_json_atomic", interleaved_write)
+    threads = [
+        threading.Thread(target=record_alert, args=(xdg, "w", "one"), kwargs={"now": 1_000_010}),
+        threading.Thread(target=record_alert, args=(xdg, "w", "two"), kwargs={"now": 1_000_011}),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(alert.message for alert in read_alerts(xdg, "w")) == ["one", "two"]
 
 
 def test_record_read_and_clear_round_trip(xdg):

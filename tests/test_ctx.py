@@ -58,7 +58,8 @@ def test_ledger_persists_and_writes_atomically(tmp_path):
     assert "b" in reopened and "a" not in reopened
     assert list(reopened) == ["b"] and len(reopened) == 1
     assert reopened.added_at("b") is not None
-    assert [p.name for p in path.parent.iterdir()] == ["sent.json"]
+    # the previous generation sits beside it as the recovery backup; no temp files remain
+    assert sorted(p.name for p in path.parent.iterdir()) == ["sent.json", "sent.json.bak"]
 
 
 def test_ledger_expiry(tmp_path, monkeypatch):
@@ -159,6 +160,70 @@ def test_unchanged_for(tmp_path):
     os.utime(target, (old, old))
     assert ctx.unchanged_for(target, "30s") is True
     assert ctx.unchanged_for(tmp_path / "missing", "30s") is False
+
+
+def test_two_ledger_handles_in_one_ctx_share_one_document(tmp_path):
+    """ctx.ledger() built a fresh instance per call, each with its own snapshot: the second handle's
+    blind overwrite silently discarded the first handle's adds."""
+    ctx = make_ctx(tmp_path)
+    first, second = ctx.ledger("x"), ctx.ledger("x")
+    assert first is second
+    first.add("kept")
+    assert "kept" in second
+    one, two = ctx.checkpoint("c"), ctx.checkpoint("c")
+    assert one is two
+
+
+def test_a_corrupt_ledger_recovers_its_last_good_backup(tmp_path):
+    path = tmp_path / "sent.json"
+    ledger = Ledger(path)
+    ledger.add("first")
+    ledger.add("second")  # the save before this one left {first} in sent.json.bak
+    path.write_text("{garbage")
+    recovered = Ledger(path)
+    assert "first" in recovered
+    quarantined = sorted(tmp_path.glob("sent.json.corrupt-*"))
+    assert [item.read_text() for item in quarantined] == ["{garbage"]
+
+
+def test_a_corrupt_checkpoint_recovers_its_last_good_backup(tmp_path):
+    path = tmp_path / "doc.json"
+    checkpoint = Checkpoint(path)
+    checkpoint.save({"a": 1})
+    checkpoint.save({"a": 2})
+    path.write_text("{garbage")
+    assert Checkpoint(path).value == {"a": 1}
+    assert sorted(tmp_path.glob("doc.json.corrupt-*"))
+
+
+def test_run_caps_captured_output_at_the_capture_limit(tmp_path):
+    """ctx.run buffered the whole output and clipped afterwards: a hook printing megabytes could
+    OOM the worker before its deadline. Capture is capped while it streams, like the runner's."""
+    ctx = make_ctx(tmp_path)  # capture_bytes=1000
+    completed = ctx.run([sys.executable, "-c", "print('x' * 200000)"])
+    assert len(completed.stdout) < 5000
+
+
+@pytest.mark.posix_only
+def test_run_timeout_ends_the_whole_process_tree(tmp_path):
+    """On timeout only the direct child was killed; grandchildren it started kept running."""
+    ctx = make_ctx(tmp_path, deadline_in=30)
+    marker = tmp_path / "grandchild-ran"
+    with pytest.raises(subprocess.TimeoutExpired):
+        ctx.run(["sh", "-c", f"(sleep 2; touch {marker}) & sleep 10"], timeout=1)
+    time.sleep(3)
+    assert not marker.exists()
+
+
+def test_glob_is_relative_to_the_watch_dir_not_the_cwd(tmp_path, monkeypatch):
+    ctx = make_ctx(tmp_path)
+    (ctx.watch_dir / "here.txt").write_text("x")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "here.txt").write_text("y")
+    monkeypatch.chdir(elsewhere)
+    assert [path.name for path in ctx.glob("*.txt")] == ["here.txt"]
+    assert ctx.glob("*.txt")[0].parent == ctx.watch_dir
 
 
 def test_run_captures_and_reports(tmp_path):
@@ -273,7 +338,7 @@ def test_checkpoint_save_is_atomic_and_leaves_no_temp_file(tmp_path):
     for index in range(3):
         ctx.checkpoint("mirror").save({"n": index})
     directory = tmp_path / "data" / "checkpoints"
-    assert sorted(path.name for path in directory.iterdir()) == ["mirror.json"]
+    assert sorted(path.name for path in directory.iterdir()) == ["mirror.json", "mirror.json.bak"]
     assert make_ctx(tmp_path).checkpoint("mirror").value == {"n": 2}
 
 

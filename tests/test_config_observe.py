@@ -16,6 +16,15 @@ def problems(make_watch, text):
     return [str(problem) for problem in info.value.problems]
 
 
+def test_observer_ssh_options_cannot_weaken_host_verification(make_watch):
+    found = problems(
+        make_watch,
+        "[observe.r]\nkind = 'remote_files'\nremote = 'me@linux1'\ndir = '/data'\n"
+        "ssh_options = ['-o', 'ProxyCommand=evil']\n",
+    )
+    assert any("'ssh_options'" in problem and "ProxyCommand" in problem for problem in found)
+
+
 def test_no_observers_by_default(make_watch):
     assert load(make_watch, "").observers == {}
 

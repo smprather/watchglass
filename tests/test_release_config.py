@@ -46,6 +46,13 @@ def test_publish_is_gated_on_tests_and_on_the_tag_matching_the_version():
     assert "attestations: true" in PUBLISH
 
 
+def test_the_suite_runs_under_a_coverage_gate_on_one_cell():
+    assert "coverage run -m pytest" in CI
+    assert "coverage report --fail-under=" in CI
+    for module in ("transfer.py", "runner.py", "scheduler.py", "recipes/*.py"):
+        assert f'--include="*/{module}"' in CI
+
+
 def test_jobs_are_time_bounded():
     for workflow in (CI, PUBLISH):
         assert "timeout-minutes:" in workflow

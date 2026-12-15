@@ -29,6 +29,54 @@ ACT_PY = '''
 SLEEP = py("import time; time.sleep(30)")
 
 
+def test_supervise_never_hangs_on_a_reader_whose_writer_escaped():
+    """The final wait had no timeout and reader threads blocked in os.read were never closed out:
+    a grandchild that escaped the process group holding the pipe leaked a thread and fd per poll.
+    Supervision now bounds every wait, closes the pipes, and counts the leak."""
+    import subprocess
+
+    from watchglass.runner import _Reader
+
+    read_fd, write_fd = os.pipe()
+    stream = os.fdopen(read_fd, "rb")
+    reader = _Reader(stream, None)
+    reader.start()
+
+    class FakePopen:
+        returncode = None
+        waits = 0
+
+        def wait(self, timeout=None):
+            self.waits += 1
+            if self.waits <= 2:
+                raise subprocess.TimeoutExpired("fake", timeout)
+            self.returncode = 0
+            return 0
+
+    class FakeProcess:
+        def __init__(self):
+            self.popen = FakePopen()
+            self.killed = False
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            self.killed = True
+
+    runner = Runner(kill_grace=0.1)
+    process = FakeProcess()
+    start = time.monotonic()
+    try:
+        runner._supervise(process, [reader], timeout=0.1)
+        assert time.monotonic() - start < 20
+        assert process.killed
+        assert stream.closed
+        assert runner.leaked_readers >= 1
+    finally:
+        os.close(write_fd)  # let the blocked reader thread finish so the test process can exit
+
+
 def test_exit_codes_map_to_outcomes(make_watch, call_for):
     check = py('import os, sys; sys.exit(int(os.environ["CODE"]))')
     watch_dir = make_watch("cmd", config=f"[hooks]\ncheck = {check}\n[check_exit_codes]\nunknown = [3]\n")

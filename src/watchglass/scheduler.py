@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import json
 import threading
 import time
 import traceback
@@ -16,10 +17,18 @@ from watchglass.locks import hold_state_locks
 from watchglass.logstore import Sink, make_record
 from watchglass.observers import EventQueue, Observer, build_observer, stop_all
 from watchglass.offline import OfflineMarker, clear_offline, iso_time, read_offline, write_offline
-from watchglass.paths import Paths
+from watchglass.paths import Paths, write_json_atomic
 from watchglass.pollengine import PollEngine, PollReport
 from watchglass.rejections import AUTHENTICATION_FAILED, HOST_KEY_FAILED
-from watchglass.state import ANSWERS, initial_state, next_delay, should_go_offline, should_park_for_rejection
+from watchglass.state import (
+    ANSWERS,
+    Edge,
+    WatchState,
+    initial_state,
+    next_delay,
+    should_go_offline,
+    should_park_for_rejection,
+)
 from watchglass.transfer import read_activity
 
 Alert = Callable[[str, str, str], None]
@@ -88,7 +97,7 @@ class WatchRunner:
         self._clock = clock
         self._lock = threading.Lock()
         self._pending: WatchConfig | None = None
-        self.state = initial_state(config.initial_condition)
+        self.state = self._load_state(config)
         self.next_due = clock()
         self.offline: OfflineMarker | None = read_offline(paths, self.name)
         self.last_trial: float | None = None
@@ -108,6 +117,51 @@ class WatchRunner:
         self._observer_key: Any = None
         self._poke = False
         self._alert_key = alert_key(read_alerts(paths, self.name))
+
+    def _load_state(self, config: WatchConfig) -> WatchState:
+        """The persisted watch state, or the seeded initial state on a first start.
+
+        Persisting condition/pending_edge/failures beside offline.json means a restart neither
+        re-fires on_rise for an already-TRUE watch nor resets the failure count toward parking.
+        A missing file is a first start (seeded); an unreadable one is noted and also seeded.
+        """
+        path = self._paths.watch_state_file(self.name)
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return initial_state(config.initial_condition)
+        except (OSError, ValueError) as exc:
+            self._sink(make_record("watch.state_unreadable", level="WARNING", watch=self.name, error=f"{type(exc).__name__}: {exc}"))
+            return initial_state(config.initial_condition)
+        try:
+            if not isinstance(raw, dict) or raw.get("version") != 1:
+                raise ValueError("not a version 1 watch-state document")
+            pending = raw.get("pending_edge")
+            return WatchState(
+                condition=bool(raw["condition"]),
+                pending_edge=Edge(str(pending)) if pending is not None else None,
+                failures=int(raw["failures"]),
+                rejections=int(raw["rejections"]),
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            self._sink(make_record("watch.state_unreadable", level="WARNING", watch=self.name, error=f"{type(exc).__name__}: {exc}"))
+            return initial_state(config.initial_condition)
+
+    def _save_state(self) -> None:
+        """Persist the watch state. A failed save is logged once per call, never fatal to the poll."""
+        try:
+            write_json_atomic(
+                self._paths.watch_state_file(self.name),
+                {
+                    "version": 1,
+                    "condition": self.state.condition,
+                    "pending_edge": self.state.pending_edge.value if self.state.pending_edge is not None else None,
+                    "failures": self.state.failures,
+                    "rejections": self.state.rejections,
+                },
+            )
+        except OSError as exc:
+            self._sink(make_record("watch.state_save_failed", level="WARNING", watch=self.name, error=f"{type(exc).__name__}: {exc}"))
 
     @property
     def config(self) -> WatchConfig:
@@ -260,6 +314,7 @@ class WatchRunner:
             self.offline = None
             self.last_trial = None
             self.state = replace(self.state, failures=0, rejections=0)
+            self._save_state()
             self.next_due = now
             self._went_online("enabled by user")
         elif self.offline is None and marker is not None:
@@ -311,6 +366,23 @@ class WatchRunner:
         permanent_failure: str | None = None,
     ) -> None:
         """Write offline.json and log why the watch is offline."""
+        existing = read_offline(self._paths, self.name)
+        if existing is not None and existing.by_user:
+            # The operator disabled this watch while the poll was running: their marker stands,
+            # in its own words, instead of being overwritten by this poll's failure reason.
+            self.offline = existing
+            self._sink(
+                make_record(
+                    "watch.offline",
+                    level="CRITICAL",
+                    watch=self.name,
+                    reason=existing.reason,
+                    by_user=True,
+                    permanent=existing.permanent,
+                    last_failure=existing.last_failure,
+                )
+            )
+            return
         if permanent_failure is not None:
             reason = f"{permanent_failure} (fix it, then run watchglass enable {self.name})"
         elif rejection is not None:
@@ -354,18 +426,23 @@ class WatchRunner:
             return None
         config = self._config
         with self._lock:
+            poked, woken = self._poke, self._wake_requested
             self._wake_requested = False
             self._poke = False
             mark, events = self.events.pending()
         with hold_state_locks(self._paths.runtime_watch_lock(self.name), self._paths.watch_lock(self.name)):
             # Checked under the lock: `watchglass rename` moves the directory while holding it.
             if not config.watch_dir.is_dir():
+                with self._lock:  # the poke that asked for this poll is not lost just because the dir moved
+                    self._poke = self._poke or poked
+                    self._wake_requested = self._wake_requested or woken
                 return None
             trial = self.offline is not None
             if trial:
                 self.last_trial = now
             report = self._engine.poll(config, self.state, trial=trial, events=events, on_hook=self._record_in_flight)
         self.state = report.after
+        self._save_state()
         if not report.failed and report.outcome in ANSWERS:
             with self._lock:
                 self.events.ack(mark)

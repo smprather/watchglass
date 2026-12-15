@@ -70,7 +70,7 @@ sent.add(ctx.file_key(path))               # saved at once, atomically
 - Every `add` and `discard` rewrites the file atomically, so a crash in the middle of a loop keeps everything recorded so far.
 - `ctx.file_key(path)` is `"<absolute path>|<size>|<mtime_ns>"`: a new file that reuses an old name gets a new key, so it is processed.
 - `ctx.ledger(name, expire="90d")` forgets entries older than that. **Only expire keys for things that go away.** If the thing a key stands for can still be seen after its entry expires, the watch processes it again.
-- A ledger file that cannot be read raises `watchglass.LedgerCorrupt`, whose message names the file. Fix it, or delete it to start with an empty ledger.
+- Every save keeps the previous generation as `<name>.bak` beside the ledger (checkpoints likewise). A ledger file that cannot be read raises `watchglass.LedgerCorrupt`, whose message names the file, unless the `.bak` generation reads cleanly: then the corrupt file is moved aside as `<name>.corrupt-<timestamp>` for manual recovery and the backup generation is used. Fix it, or delete it to start with an empty ledger.
 - The format is JSON: `{"version": 1, "entries": {"<key>": <unix time added>}}`.
 
 ## Renaming and deleting watches

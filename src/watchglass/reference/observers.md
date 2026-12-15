@@ -32,7 +32,7 @@ Write `command = ["./feed.py"]`, not `["python", "feed.py"]`. A relative `.py` p
 
 - **Each line it prints on stdout is one event.** A line holding a JSON object is used as-is; any other line becomes `{"line": "<text>"}`. Lines longer than 1 MiB are dropped.
 - **Flush stdout after every line.** Programs writing to a pipe often buffer output in blocks, so events would arrive late or in bursts (`print(..., flush=True)`, `stdbuf -oL`, `sys.stdout.flush()`).
-- `{"event": "heartbeat"}` lines are not delivered; they only prove the program is alive. With `heartbeat_timeout`, a program that prints nothing (heartbeats included) for that long is stopped and restarted.
+- `{"event": "heartbeat"}` lines are not delivered; they only prove the program is alive. With `heartbeat_timeout`, a program that prints nothing (heartbeats included) for that long is stopped and restarted. Progress printed on stderr counts as alive too.
 - stderr lines are logged as `observer.output` records (at most 20 a minute; the rest are counted). The last 5 are also on the `observer.stopped` record.
 - When the program exits (or is stopped for silence) it is restarted after 5s, then 10s, 20s … up to 5 minutes; a run that lasted 5 minutes resets the delay to 5s.
 

@@ -17,6 +17,13 @@ def test_pid_alive():
     assert platform.pid_alive(child.pid) is False
 
 
+def test_pid_alive_refuses_absurd_pids_instead_of_raising():
+    """A corrupt status.json pid used to raise OverflowError from os.kill, and -1 read as alive."""
+    assert platform.pid_alive(-1) is False
+    assert platform.pid_alive(0) is False
+    assert platform.pid_alive(10**30) is False
+
+
 @pytest.mark.posix_only
 def test_posix_default_dirs():
     config, state, runtime = platform.default_app_dirs({"HOME": "/home/u", "TMPDIR": "/var/tmp"}, uid=7)

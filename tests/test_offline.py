@@ -20,7 +20,8 @@ def test_write_json_atomic_fsyncs_the_new_document_before_the_rename(tmp_path, m
     monkeypatch.setattr(os, "fsync", lambda fd: synced.append(fd) or real(fd))
     target = tmp_path / "offline.json"
     write_json_atomic(target, {"x": 1})
-    assert len(synced) == 1
+    # the document fsync, plus the parent-directory fsync that makes the rename itself durable
+    assert len(synced) == 2
     assert json.loads(target.read_text()) == {"x": 1}
 
 

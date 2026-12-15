@@ -10,6 +10,7 @@ from __future__ import annotations
 import fnmatch
 import os
 import shutil
+import stat
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -52,7 +53,8 @@ def settled_files(settings: Mapping[str, Any]) -> list[Path]:
         if any(fnmatch.fnmatch(name, pattern) for pattern in settings["ignore"]):
             continue
         try:
-            if path.is_file() and now - path.stat().st_mtime >= settings["settle"]:
+            info = path.lstat()  # never through a symlink: a staging tree may be producer-writable
+            if stat.S_ISREG(info.st_mode) and now - info.st_mtime >= settings["settle"]:
                 found.append(path)
         except OSError:
             continue
@@ -96,7 +98,8 @@ def _archive(path: Path, directory: Path, keep_for: float) -> None:
     cutoff = time.time() - keep_for
     for old in directory.iterdir():
         try:
-            if old.is_file() and old.stat().st_mtime < cutoff:
+            info = old.lstat()  # never through a symlink, and only regular files we could have archived here
+            if stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff:
                 old.unlink()
         except OSError:
             continue

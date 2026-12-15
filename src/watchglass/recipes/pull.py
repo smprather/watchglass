@@ -223,7 +223,7 @@ def on_true(ctx: Ctx) -> None:
                 if settings["resume"]:
                     with contextlib.suppress(OSError):
                         resumed = part.stat().st_size
-                if resumed:
+                if resumed and resumed < item["size"]:
                     ctx.event(
                         f"resuming {item['name']} at {format_bytes(resumed)} of {format_bytes(item['size'])} "
                         f"from {settings['remote']}",

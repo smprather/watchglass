@@ -373,6 +373,16 @@ class TreeWatcher(object):
         fresh = False
         settle = self.options["settle"]
         now = time.time()
+        heartbeat = self.options.get("heartbeat", 30.0)
+        emit_heartbeat = getattr(self.output, "heartbeat_if_due", None)
+        seen = [0]
+
+        def tick():
+            # A walk over a huge tree can outlast the heartbeat interval with nothing to say:
+            # without these the local side concludes the connection is dead and reconnects in a loop.
+            seen[0] += 1
+            if emit_heartbeat is not None and seen[0] % 1024 == 0:
+                emit_heartbeat(heartbeat)
 
         def unreadable(exc):
             where = exc.filename
@@ -391,6 +401,7 @@ class TreeWatcher(object):
                     continue
                 dirs.add(path)
                 keep.append(name)
+                tick()
             dirnames[:] = keep
             for name in sorted(filenames):
                 if ignored(decode(name), self.options["ignore"]):
@@ -411,6 +422,7 @@ class TreeWatcher(object):
                     fresh = True
                     continue
                 files[path] = (info.st_size, info.st_mtime)
+                tick()
         return files, dirs, held, fresh, blocked
 
     def add_watches(self, dirs):

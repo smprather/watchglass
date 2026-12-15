@@ -62,6 +62,7 @@ packages = ["src/watchglass"]
 [dependency-groups]
 dev = [
     "asyncssh>=2.24.0,<3",
+    "coverage>=7,<8",
     "pytest>=8,<10",
     "pytest-timeout>=2,<3",
     "ruff>=0.6,<1",
@@ -75,6 +76,9 @@ markers = ["network: needs network access (skipped when WATCHGLASS_SKIP_NETWORK=
 # Every test is bounded: the e2e ones wait up to two minutes for a real ssh/scp, and a wedged one used
 # to burn the runner's whole limit before failing.
 timeout = 240
+
+[tool.coverage.run]
+source = ["src/watchglass"]
 
 [tool.ruff]
 line-length = 120

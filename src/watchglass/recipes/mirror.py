@@ -61,6 +61,19 @@ class Plan:
         return not (self.mkdir or self.copy or self.deleted)
 
 
+def _validate_plan_paths(plan: Plan) -> None:
+    """Refuse any plan path that is not a clean relative path.
+
+    check_* builds these paths from walks that cannot produce anything else, so this never fires
+    today; it exists so the actions never trust the payload blindly with unlink/rename targets
+    (a future check bug or a tampered payload must not delete outside the tree).
+    """
+    for relative in (*plan.mkdir, *plan.copy, *plan.deleted):
+        parts = relative.replace("\\", "/").split("/")
+        if not relative or relative.startswith(("/", "\\")) or any(part in ("", ".", "..") for part in parts):
+            raise TransferFailed(f"mirror plan path {relative!r} is not a clean relative path; refusing to act on it")
+
+
 def ignored(name: str, patterns: Sequence[str]) -> bool:
     return any(fnmatch.fnmatch(name, pattern) for pattern in patterns)
 
@@ -563,6 +576,7 @@ def on_true_push(ctx: Ctx) -> None:
     """
     settings = ctx.settings
     plan = Plan.from_payload(ctx.payload or {})
+    _validate_plan_paths(plan)
     state = ctx.checkpoint(CHECKPOINT)
     document = state.value or {}
     files = files_of(document)
@@ -667,6 +681,7 @@ def on_true_pull(ctx: Ctx) -> None:
     settings = ctx.settings
     payload = ctx.payload if isinstance(ctx.payload, Mapping) else {}
     plan = Plan.from_payload(payload)
+    _validate_plan_paths(plan)
     times = {str(path): float(mtime) for path, mtime in (payload.get("times") or {}).items()}
     state = ctx.checkpoint(CHECKPOINT)
     document = state.value or {}

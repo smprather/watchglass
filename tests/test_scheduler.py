@@ -60,6 +60,68 @@ def test_polls_immediately_then_after_the_interval(make_watch, runner_for):
     assert report is not None and report.before.condition is True
 
 
+def test_watch_state_survives_a_restart_without_refiring_on_rise(make_watch, runner_for):
+    """Condition, pending edge and failure counts were memory-only: every restart re-fired on_rise
+    for an already-TRUE watch and reset failures toward max_failures."""
+    watch_dir = make_watch(
+        "w",
+        config='initial_condition = true\ninterval = "60s"\n[hooks]\ncheck = ["true"]\non_rise = ["sh", "-c", "echo rise >> rises.txt"]\n',
+    )
+    clock = Clock()
+    first = runner_for(watch_dir, [], [], clock)
+    assert first.poll_once(clock()) is not None
+    rises = watch_dir / "rises.txt"
+    assert rises.read_text().splitlines() == ["rise"]
+    second = runner_for(watch_dir, [], [], clock)
+    assert second.state.condition is True
+    assert second.state.pending_edge is None
+    assert second.poll_once(clock()) is not None
+    assert rises.read_text().splitlines() == ["rise"]  # not fired again
+
+
+def test_failure_counts_survive_a_restart(make_watch, runner_for):
+    watch_dir = make_watch("w", config='interval = "60s"\n[hooks]\ncheck = "exit 9"\n')
+    clock = Clock()
+    first = runner_for(watch_dir, [], [], clock)
+    first.poll_once(clock())
+    assert first.state.failures == 1
+    second = runner_for(watch_dir, [], [], clock)
+    assert second.state.failures == 1
+
+
+def test_parking_never_overwrites_a_user_disable(make_watch, runner_for, xdg):
+    """An operator's `disable` written while a poll ran used to be replaced wholesale by that
+    poll's failure-limit marker, losing the by_user marker and its reason."""
+    from watchglass.offline import OfflineMarker, read_offline, write_offline
+
+    watch_dir = make_watch("w", config='interval = "60s"\n[hooks]\ncheck = ["true"]\n')
+    runner = runner_for(watch_dir, [], [], Clock())
+    write_offline(xdg, "w", OfflineMarker(reason="disabled by the operator", since="2026-01-01T00:00:00.000+00:00", by_user=True))
+    runner._park(1_700_000_000.0, "boom")
+    marker = read_offline(xdg, "w")
+    assert marker is not None and marker.by_user and marker.reason == "disabled by the operator"
+
+
+def test_a_poke_is_not_lost_when_the_watch_dir_vanishes_mid_poll(make_watch, runner_for):
+    """poll_once cleared the poke flags before checking the watch still exists; a rename landing
+    between the two silently ate the poke and the event waited for the interval."""
+    import shutil
+
+    watch_dir = make_watch("w", config='interval = "3600s"\n[hooks]\ncheck = ["true"]\n')
+    clock = Clock()
+    runner = runner_for(watch_dir, [], [], clock)
+    assert runner.poll_once(clock()) is not None
+    moved = watch_dir.with_name("w-moved")
+    shutil.move(str(watch_dir), str(moved))
+    try:
+        runner._poke = True
+        assert runner.poll_once(clock()) is None
+        assert runner._poke is True
+    finally:
+        shutil.move(str(moved), str(watch_dir))
+    assert runner.poll_once(clock()) is not None
+
+
 def test_poke_polls_before_the_interval(make_watch, runner_for):
     watch_dir = make_watch("w", config='interval = "60s"\n[hooks]\ncheck = ["true"]\n')
     clock = Clock()

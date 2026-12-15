@@ -120,6 +120,13 @@ def test_mirror_pull_gets_the_tree_observer(make_watch):
     assert observer.skip_checkpoint == "mirror" and observer.ignore == (".git",)
 
 
+def test_ssh_options_cannot_weaken_host_verification(make_watch):
+    """ssh keeps the first value, and watchglass's strict defaults come after user ssh_options:
+    StrictHostKeyChecking=no there silently defeated the known_hosts check."""
+    found = problems(make_watch, PULL + "ssh_options = ['-o', 'StrictHostKeyChecking=no']\n")
+    assert any("'ssh_options'" in problem and "StrictHostKeyChecking" in problem for problem in found)
+
+
 @pytest.mark.parametrize("remote_dir", ["~/data/tree", "data/tree", "."])
 def test_mirror_pull_needs_an_absolute_remote_dir(make_watch, remote_dir):
     """The watcher expands `~` on the remote host, so its absolute paths could never match a tilde

@@ -37,6 +37,8 @@ DEFAULT_SSH = [
     "ControlMaster=no",
     "-o",
     "ControlPath=none",
+    "-o",
+    "StrictHostKeyChecking=yes",
 ]
 
 

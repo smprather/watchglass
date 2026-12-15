@@ -94,6 +94,34 @@ def test_tree_mode_never_emits_a_name_watchglass_cannot_encode(capsys):
     assert capsys.readouterr().err.count("not UTF-8") == 1
 
 
+def test_a_long_walk_emits_heartbeats_so_the_local_side_does_not_reconnect(tmp_path):
+    """The walk emitted no heartbeat: a tree whose walk outlasts the heartbeat interval looked
+    dead to the local observer, which killed and restarted the ssh connection in a loop."""
+    module = _load_watcher()
+    for index in range(3000):
+        (tmp_path / f"f{index}.txt").write_text("x", encoding="ascii")
+
+    class Output:
+        def __init__(self):
+            self.sent = []
+            self.heartbeats = 0
+            self.last = 0.0
+
+        def send(self, message):
+            self.sent.append(message)
+
+        def heartbeat_if_due(self, heartbeat):
+            self.heartbeats += 1
+
+    output = Output()
+    watcher = module.TreeWatcher(
+        {"dir": str(tmp_path), "expected_files": [], "expected_dirs": [], "settle": 0.0, "ignore": [], "heartbeat": 30.0},
+        output,
+    )
+    watcher.walk()
+    assert output.heartbeats >= 1
+
+
 def test_an_unreadable_subtree_is_never_reported_gone(tmp_path):
     """A walk that did not finish must not delete: its files are unknown, not absent."""
     import os

@@ -119,6 +119,19 @@ def test_a_recipe_watch_without_ssh_on_path_says_so(xdg, make_watch, monkeypatch
     assert any("needs OpenSSH 'ssh' on PATH" in problem for problem in problems), problems
 
 
+def test_a_mirror_watch_without_ssh_on_path_says_so(xdg, make_watch, monkeypatch):
+    """Mirror drives ssh for its batched remote commands, not just scp: validate used to check scp only."""
+    make_watch(
+        "relay",
+        config='recipe = "mirror"\n[settings]\ndirection = "push"\nremote = "u@h"\nremote_dir = "/d"\nlocal_dir = "stage"\n',
+    )
+    monkeypatch.setenv("PATH", "/nonexistent")
+    monkeypatch.setattr("watchglass.platform.hot_environment", lambda: {})
+    result = run("validate", "--json")
+    problems = json.loads(result.output)["watches"][0]["problems"]
+    assert any("needs OpenSSH 'ssh' on PATH" in problem for problem in problems), problems
+
+
 @pytest.mark.posix_only
 def test_validate_uses_the_environment_file_path(xdg, make_watch, tmp_path):
     """A hook program on the environment_file's PATH must not be reported missing."""

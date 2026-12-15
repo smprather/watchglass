@@ -473,6 +473,9 @@ class CommandObserver(Observer):
                 raw = stream.readline(MAX_LINE)
                 if not raw:
                     return
+                # Progress on stderr is liveness too: a program reporting on stderr while its
+                # stdout is quiet is not dead, and killing it every heartbeat_timeout was wrong.
+                self._last_line = time.monotonic()
                 text = raw.decode("utf-8", errors="replace").rstrip("\r\n")
                 if text.strip():
                     tail.append(text)
@@ -506,6 +509,7 @@ class FilesObserver(Observer):
         self._reported: set[tuple[str, int, int]] = set()
         self._held: set[tuple[str, Version]] = set()  # settled without a matching marker
         self._bad_names: set[str] = set()  # names that cannot be encoded as UTF-8, noted once each
+        self._hash_attempts: dict[str, int] = {}  # consecutive unreadable reads per path (backoff)
 
     def _ignored(self, name: str) -> bool:
         return any(fnmatch.fnmatch(name, pattern) for pattern in self.config.ignore)
@@ -571,7 +575,7 @@ class FilesObserver(Observer):
                     continue
                 path = directory / name
                 try:
-                    info = path.stat()
+                    info = path.stat()  # deliberately follows symlinks (docs observers); recipes skip them
                 except OSError:
                     continue
                 if stat.S_ISREG(info.st_mode):
@@ -661,6 +665,7 @@ class FilesObserver(Observer):
                 seen = candidates.get(path)
                 if seen is None or seen[0] != version:
                     seen = candidates[path] = (version, now)
+                    self._hash_attempts.pop(path, None)
                 newest = max(info.st_mtime_ns, marker[1] if marker else 0) / 1e9
                 if now - seen[1] < settle or wall - newest < settle:
                     continue
@@ -668,8 +673,14 @@ class FilesObserver(Observer):
                 try:
                     extra = self._verified(path, marker)
                 except OSError:
-                    candidates[path] = (version, now)  # unreadable for now (locked on Windows): again after settle
+                    # Unreadable for now (locked on Windows): back off exponentially instead of
+                    # re-hashing the whole file every second for as long as it stays locked.
+                    attempts = self._hash_attempts.get(path, 0) + 1
+                    self._hash_attempts[path] = attempts
+                    delay = min(FILES_SETTLE_STEP * 2 ** (attempts - 1), 60.0)
+                    candidates[path] = (version, now + delay)
                     continue
+                self._hash_attempts.pop(path, None)
                 if extra is None:
                     self._held.add((path, version))
                     continue

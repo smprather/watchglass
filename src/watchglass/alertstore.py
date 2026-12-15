@@ -15,8 +15,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from watchglass.locks import hold_lock
 from watchglass.offline import iso_time
-from watchglass.paths import Paths, write_json_atomic
+from watchglass.paths import Paths, quarantine, write_json_atomic
 
 MAX_ALERTS = 20  # the newest alerts are the ones an operator acts on; the file stays small
 
@@ -70,6 +71,41 @@ def read_alerts(paths: Paths, watch: str) -> list[Alert]:
     return read_alert_file(paths.alert_file(watch), watch)
 
 
+def _lock_path(path: Path) -> Path:
+    return path.parent / f".{path.name}.lock"
+
+
+def _read_document(path: Path) -> tuple[list[Alert], bool]:
+    """(alerts, corrupt): a corrupt file reports no alerts and True, so the caller can quarantine
+    it instead of overwriting the operator's only copy with the next record."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return [], path.exists()
+    if not isinstance(raw, dict) or not isinstance(raw.get("alerts"), list):
+        return [], True
+    alerts: list[Alert] = []
+    for item in raw["alerts"]:
+        if not isinstance(item, dict) or not isinstance(item.get("message"), str):
+            return [], True
+        hook = item.get("hook")
+        poll_id = item.get("poll_id")
+        alerts.append(
+            Alert(
+                message=item["message"],
+                since=str(item.get("since") or ""),
+                hook=hook if isinstance(hook, str) else None,
+                poll_id=poll_id if isinstance(poll_id, str) else None,
+            )
+        )
+    return alerts, False
+
+
+def _quarantine(path: Path) -> None:
+    """Move a corrupt alerts file aside, keeping its bytes for manual recovery."""
+    quarantine(path)
+
+
 def record_alert_file(
     path: Path,
     message: str,
@@ -79,11 +115,22 @@ def record_alert_file(
     watch: str = "watch",
     now: float | None = None,
 ) -> Alert:
-    """Append one alert and keep the newest MAX_ALERTS. Callers run one hook at a time, so the read-modify-write
-    races only with `watchglass ack`, whose unlink wins or loses as a whole either way."""
+    """Append one alert and keep the newest MAX_ALERTS.
+
+    The read-modify-write holds the file's lock: polls are serialized per watch, but `watchglass ack`
+    runs in its own process, and unlocked an interleaved read loses one side's update. A corrupt file
+    is quarantined (kept for recovery) rather than overwritten with just this alert.
+    """
+    del watch  # the synthetic unreadable alert belonged to the old no-lock read; _read_document replaces it
     alert = Alert(message=message, since=iso_time(time.time() if now is None else now), hook=hook, poll_id=poll_id)
-    alerts = [*read_alert_file(path, watch), alert][-MAX_ALERTS:]
-    write_json_atomic(path, {"version": 1, "alerts": [asdict(item) for item in alerts]})
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with hold_lock(_lock_path(path)):
+        alerts, corrupt = _read_document(path)
+        if corrupt:
+            _quarantine(path)
+            alerts = []
+        alerts = [*alerts, alert][-MAX_ALERTS:]
+        write_json_atomic(path, {"version": 1, "alerts": [asdict(item) for item in alerts]})
     return alert
 
 
@@ -98,12 +145,18 @@ def record_alert(
 def clear_alerts(paths: Paths, watch: str) -> int:
     """Acknowledge every alert. Returns how many were cleared (a file that cannot be read counts as one)."""
     path = paths.alert_file(watch)
-    cleared = len(read_alerts(paths, watch))
-    try:
-        path.unlink()
-    except FileNotFoundError:
+    if not path.exists():
         return 0
-    return cleared
+    with hold_lock(_lock_path(path)):
+        alerts, corrupt = _read_document(path)
+        if corrupt:
+            _quarantine(path)
+            return 1  # as documented: an unreadable file counts as one cleared alert
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return 0
+        return len(alerts)
 
 
 def alert_key(alerts: list[Alert]) -> str | None:

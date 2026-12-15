@@ -27,6 +27,7 @@ from watchglass.paths import Paths, write_json_atomic
 from watchglass.pollengine import PollEngine
 from watchglass.runner import DRAIN_GRACE, KILL_GRACE, Runner
 from watchglass.scheduler import WatchRunner
+from watchglass.statusdoc import StatusDocument
 
 Signature = tuple[int, int] | None
 
@@ -306,10 +307,9 @@ class Service:
         self.write_status(self._clock(), running=False)
 
     def write_status(self, now: float, *, running: bool = True) -> None:
-        document = {
-            # status.json's own format: new fields are additive; bump this only if an existing field changes meaning
-            "format": 1,
-            "service": {
+        # statusdoc owns the format: new fields are additive; bump FORMAT only if a field changes meaning
+        document = StatusDocument(
+            service={
                 "running": running,
                 "pid": os.getpid(),
                 "host": self._host,
@@ -320,10 +320,10 @@ class Service:
                 "config_error": self._global_error,
                 "only": sorted(self._only),
             },
-            "watches": {name: runner.snapshot(now) for name, runner in sorted(self.runners.items())},
-            "invalid_watches": {
+            watches={name: runner.snapshot(now) for name, runner in sorted(self.runners.items())},
+            invalid_watches={
                 name: error for name, error in sorted(self._watch_errors.items()) if name not in self.runners
             },
-            "problems": sorted(self._reported_problems),
-        }
+            problems=sorted(self._reported_problems),
+        ).to_dict()
         write_json_atomic(self.paths.status_file, document)

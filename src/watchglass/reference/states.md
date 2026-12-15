@@ -20,13 +20,13 @@
 
 ## Rules
 
-1. **Start.** When the service starts, and when a watch appears while it runs, the condition is `initial_condition` (default `false`). A condition that is already TRUE then fires `on_rise`; one that is FALSE fires nothing. Write the check so that TRUE is the thing to act on.
+1. **Start.** A watch with no saved state starts from `initial_condition` (default `false`); a condition that is already TRUE then fires `on_rise`, one that is FALSE fires nothing. Write the check so that TRUE is the thing to act on. After a restart the saved condition and pending edge resume instead (rule 7).
 2. **Edges are retried until they succeed.** A FALSE→TRUE change leaves a pending `on_rise` that is cleared only when `on_rise` succeeds; until then it runs again on every poll that answers `true`. If the condition flips back first, the pending edge is replaced by the opposite one. So actions run *at least once*: make them safe to repeat.
 3. **Actions in one poll run in order and stop at the first failure.** If `on_rise` fails, `on_true` does not run in that poll.
 4. **Polls of one watch never overlap.** `interval` is measured from the end of a poll to the start of the next (longer after failures; see `watchglass docs failures`). Different watches run independently and in parallel.
 5. **Config changes keep the state.** A changed config applies from the next poll; the condition, pending edge and failure count are kept.
 6. **Missing hooks are skipped.** A pending edge whose hook does not exist is dropped at once.
-7. **The condition is not saved across restarts.** Restarting the service starts every watch from `initial_condition` again; durable facts belong in ledgers.
+7. **The condition is saved across restarts.** The service persists each watch's condition, pending edge and failure count beside `offline.json`, so a restart resumes where the watch left off: an already-TRUE watch does not fire `on_rise` again, and failures keep counting toward the limit. `initial_condition` applies only to a watch with no saved state. Durable facts about the outside world still belong in ledgers.
 
 ## Testing the rules
 

@@ -11,6 +11,14 @@ from typing import Any
 from watchglass.paths import Paths, write_json_atomic
 
 
+def epoch(value: Any) -> float | None:
+    """The inverse of iso_time: parse an RFC 3339 stamp to epoch seconds, or None when it is not one."""
+    try:
+        return datetime.fromisoformat(str(value)).timestamp()
+    except ValueError:
+        return None
+
+
 def iso_time(epoch: float) -> str:
     """Local time as RFC 3339 with offset and milliseconds, clamped to the calendar's range.
 

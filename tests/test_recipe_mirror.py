@@ -436,6 +436,24 @@ def test_a_pull_deletion_that_fails_stays_in_the_checkpoint(tmp_path):
     assert mirror.files_of(ctx.checkpoint("mirror").value) == {"b.txt": [1.0, 5.0]}
 
 
+def test_a_pull_plan_with_a_traversal_path_is_refused(tmp_path):
+    """on_true_pull trusted payload paths for unlink without revalidating them (check_pull filters
+    today, so this is defence in depth): a tampered or future-buggy plan must not delete outside."""
+    local = Path(pull_settings(tmp_path)["local_dir"])
+    local.mkdir(parents=True, exist_ok=True)
+    (local / "b.txt").write_bytes(b"x")
+    events = [{"event": "gone", "paths": ["/tree/b.txt"]}]
+    ctx = FakeCtx(tmp_path, pull_settings(tmp_path, delete=True), events=events)
+    ctx.checkpoint("mirror").save(mirror.as_document({"b.txt": [1, 5.0]}, set()))
+    _, payload = mirror.check(ctx)
+    payload["deleted"] = ["../evil.txt"]
+    ctx.payload = payload
+    with pytest.raises(TransferFailed, match="plan path"):
+        mirror.on_true(ctx)
+    assert (local / "b.txt").exists()
+    assert mirror.files_of(ctx.checkpoint("mirror").value) == {"b.txt": [1.0, 5.0]}
+
+
 def test_delete_off_forgets_a_gone_path_but_keeps_the_local_file(tmp_path):
     local = Path(pull_settings(tmp_path)["local_dir"])
     local.mkdir(parents=True, exist_ok=True)

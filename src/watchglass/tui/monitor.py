@@ -10,7 +10,6 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +17,7 @@ from watchglass import transfer
 from watchglass.config import ConfigError, Discovery, discover_watches, load_global_config
 from watchglass.durations import format_duration
 from watchglass.logquery import LogFilter, follow_log, select_records
+from watchglass.offline import epoch as _epoch
 from watchglass.output import NORMAL, format_record, record_level, sanitize
 from watchglass.paths import Paths
 from watchglass.statusview import collect_status, failure_kind, read_status, service_running, watch_state
@@ -80,13 +80,6 @@ class Status:
     stale: bool
     stale_since: float | None
     follower_error: str | None
-
-
-def _epoch(value: Any) -> float | None:
-    try:
-        return datetime.fromisoformat(str(value)).timestamp()
-    except ValueError:
-        return None
 
 
 def _first_line(text: Any) -> str:

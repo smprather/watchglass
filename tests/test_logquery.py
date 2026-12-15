@@ -36,6 +36,14 @@ def test_parse_when():
         parse_when("soon", now)
 
 
+def test_parse_when_refuses_an_absurd_duration_cleanly():
+    """A huge --since used to escape as OverflowError (a traceback) instead of the clean ValueError."""
+    with pytest.raises(ValueError, match="neither a duration"):
+        parse_when("999999999999999999s")
+    with pytest.raises(ValueError, match="neither a duration"):
+        parse_when("1000000000d")
+
+
 def test_filters_and_limit(tmp_path):
     path = tmp_path / "watchglass.jsonl"
     write_lines(path, [

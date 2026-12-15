@@ -37,6 +37,7 @@ from watchglass.activity import (
 from watchglass.ctx import CommandFailed
 from watchglass.durations import format_duration
 from watchglass.rejections import rejection_reason
+from watchglass.remote import ssh_option_problem
 
 PROTOCOLS = ("scp", "sftp")
 PASSWORD_MODES = ("askpass", "conpty")
@@ -469,6 +470,11 @@ class ScpOptions:
     preserve_mtime: bool = False
 
     def __post_init__(self) -> None:
+        problem = ssh_option_problem(self.ssh_options)
+        if problem is not None:
+            # Config load checks this too, with line numbers; this is the same refusal for a hook
+            # building ScpOptions itself (ctx.transfer), where the ssh_options reach ssh unchecked.
+            raise ValueError(f"refusing ssh_options: {problem}")
         if self.protocol not in PROTOCOLS:
             raise ValueError(f"protocol must be one of {', '.join(PROTOCOLS)}, got {self.protocol!r}")
         if self.password_env is not None and not _VARIABLE.fullmatch(self.password_env):

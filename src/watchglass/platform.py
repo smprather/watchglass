@@ -18,7 +18,7 @@ import threading
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import IO, Any, BinaryIO
 
 IS_WINDOWS = os.name == "nt"
 APP = "watchglass"
@@ -156,7 +156,13 @@ def hot_environment() -> dict[str, str]:
 
 
 def pid_alive(pid: int) -> bool:
-    """Whether a process with this ID exists. Never signals or terminates it."""
+    """Whether a process with this ID exists. Never signals or terminates it.
+
+    Absurd pids (from a corrupt status.json) are simply not alive: os.kill would raise
+    OverflowError past C int range, and -1 would mean the process group, not a process.
+    """
+    if pid <= 0 or pid > (0xFFFFFFFF if IS_WINDOWS else 4_194_304):
+        return False
     if IS_WINDOWS:
         # os.kill(pid, 0) would *terminate* the process on Windows.
         handle = _kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
@@ -175,7 +181,76 @@ def pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
+    except OverflowError:
+        return False
     return True
+
+
+def fsync_parent(parent: Path) -> None:
+    """Fsync a directory so a rename into it is durable (POSIX; a no-op best effort elsewhere).
+
+    The atomic writers fsync the temp file before the rename, but without this the rename itself
+    can vanish on power loss, reverting offline.json to absent or a ledger to prior contents.
+    """
+    if IS_WINDOWS:
+        return  # Windows keeps replaced names durable once the file itself is flushed
+    try:
+        fd = os.open(parent, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+class CappedPipeReader(threading.Thread):
+    """Drains one pipe. With a limit, keeps only the first and last limit/2 bytes.
+
+    Used by the runner for hook output and by ctx.run, so neither buffers a hook's whole output
+    in memory before clipping it. (This was runner._Reader; runner aliases it back.)
+    """
+
+    def __init__(self, stream: IO[bytes], limit: int | None) -> None:
+        super().__init__(daemon=True)
+        self._stream = stream
+        self._limit = limit
+        self.head = bytearray()
+        self.tail = bytearray()
+        self.total = 0
+
+    def run(self) -> None:
+        fd = self._stream.fileno()
+        try:
+            while chunk := os.read(fd, 65536):
+                self.total += len(chunk)
+                if self._limit is None:
+                    self.head += chunk
+                    continue
+                half = max(self._limit // 2, 1)
+                room = half - len(self.head)
+                if room > 0:
+                    self.head += chunk[:room]
+                    chunk = chunk[room:]
+                if chunk:
+                    self.tail += chunk
+                    if len(self.tail) > half:
+                        del self.tail[:-half]
+        finally:
+            self._stream.close()
+
+    def raw(self) -> bytes:
+        return bytes(self.head) + bytes(self.tail)
+
+    def text(self) -> tuple[str, bool]:
+        omitted = self.total - len(self.head) - len(self.tail)
+        head = self.head.decode("utf-8", errors="replace")
+        tail = self.tail.decode("utf-8", errors="replace")
+        if omitted <= 0:
+            return (bytes(self.head) + bytes(self.tail)).decode("utf-8", errors="replace"), False
+        return f"{head}\n…[{omitted} bytes omitted]…\n{tail}", True
 
 
 if IS_WINDOWS:

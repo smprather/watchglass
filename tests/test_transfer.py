@@ -362,6 +362,25 @@ def test_a_file_changed_during_push_is_not_marked(tmp_path, monkeypatch):
     assert copied == ["a.bin"]  # the upload happened; no marker copy was attempted
 
 
+def test_ssh_options_cannot_weaken_host_verification_or_execute(monkeypatch):
+    """User ssh_options are placed before watchglass's strict defaults and ssh keeps the first value,
+    so these keys could silently disable host-key checking or run a local command at poll time.
+    ProxyJump stays allowed (the documented bastion path) and -F stays allowed (ssh reads the user's
+    own config by default anyway; the test suite isolates itself with an empty -F config)."""
+    for options in (
+        ["-o", "StrictHostKeyChecking=no"],
+        ["-oStrictHostKeyChecking=accept-new"],
+        ["-o", "UserKnownHostsFile=/tmp/elsewhere"],
+        ["-o", "ProxyCommand=evil"],
+        ["-o", "LocalCommand=evil"],
+        ["-E", "/tmp/ssh.log"],
+    ):
+        with pytest.raises(ValueError, match="ssh_options"):
+            ScpOptions(ssh_options=options)
+    allowed = ScpOptions(ssh_options=["-o", "ProxyJump=bastion", "-o", "StrictHostKeyChecking=yes", "-F", "/tmp/cfg"])
+    assert allowed.ssh_options[0] == "-o"
+
+
 def test_conpty_needs_windows_and_a_password_variable(monkeypatch):
     """password_mode = "conpty" is refused where it cannot work, with a message that says why (issue 6)."""
     monkeypatch.setattr(transfer.platform, "IS_WINDOWS", False)

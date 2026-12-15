@@ -76,7 +76,7 @@ def check_watch(watch_dir: Path, global_config: GlobalConfig, runner: Runner, pa
         except EnvironmentFileError as exc:
             report.problems.append(str(exc))
             return report
-        needs_ssh = watch.recipe == "pull" and not watch.settings.get("ssh_command")
+        needs_ssh = watch.recipe in ("pull", "mirror") and not watch.settings.get("ssh_command")
         for program in ("ssh", "scp") if needs_ssh else ("scp",):
             if not shutil.which(program, path=search):
                 report.problems.append(

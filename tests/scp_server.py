@@ -1,6 +1,7 @@
 """An scp server for tests (asyncssh, in a background thread): password and key auth, a pinned host key, one root."""
 
 import asyncio
+import contextlib
 import getpass
 import os
 import subprocess
@@ -50,10 +51,54 @@ class _CountingSftpServer(asyncssh.SFTPServer):
         return super().write(file_obj, offset, data)
 
 
+async def _exec_factory(process) -> None:
+    """Run the client's exec command locally, pumping stdin/stdout/stderr between the channel and it.
+
+    With this, a real ssh client binary can drive command exec (the pull recipe's helper) against
+    the harness, instead of the fake_ssh stand-in that drops ssh's options and host unchecked.
+    """
+    proc = await asyncio.create_subprocess_shell(
+        process.command,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
+    async def pump_in() -> None:
+        try:
+            while data := await process.stdin.read(65536):
+                # the channel streams are text mode; the subprocess pipes are bytes
+                proc.stdin.write(data.encode("utf-8") if isinstance(data, str) else data)
+                await proc.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+
+    async def pump_out(stream, writer) -> None:
+        try:
+            while chunk := await stream.read(65536):
+                writer.write(chunk.decode("utf-8", errors="replace") if isinstance(chunk, bytes) else chunk)
+                await writer.drain()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    tasks = [
+        asyncio.ensure_future(pump_in()),
+        asyncio.ensure_future(pump_out(proc.stdout, process.stdout)),
+        asyncio.ensure_future(pump_out(proc.stderr, process.stderr)),
+    ]
+    returncode = await proc.wait()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    process.exit(returncode)
+
+
 class ScpServer:
-    def __init__(self, root: Path, workdir: Path, chroot: bool = True) -> None:
+    def __init__(self, root: Path, workdir: Path, chroot: bool = True, *, exec_commands: bool = False) -> None:
         self.root = root
         self.chroot = chroot
+        self.exec_commands = exec_commands
         self.reads: list[int] = []  # every SFTP read offset served (see _CountingSftpServer)
         self.writes: list[int] = []  # every SFTP write offset served
         self.client_key = workdir / "client_key"
@@ -103,6 +148,7 @@ class ScpServer:
             server_factory=_Server,
             authorized_client_keys=authorized,
             allow_scp=True,
+            process_factory=_exec_factory if self.exec_commands else None,
             sftp_factory=(
                 (lambda channel: _CountingSftpServer(
                     channel, chroot=str(self.root), reads=self.reads, writes=self.writes

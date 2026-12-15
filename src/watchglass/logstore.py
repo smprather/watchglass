@@ -119,16 +119,27 @@ def level_filter(sink: Sink, minimum: str) -> Sink:
 
 
 class QueueSink:
-    """A sink any thread can call; records are delivered in order on one writer thread."""
+    """A sink any thread can call; records are delivered in order on one writer thread.
 
-    def __init__(self, sink: Sink) -> None:
+    The queue is bounded: behind a stalled disk it used to grow without limit, taking service
+    memory with it. Past the bound records are dropped and counted (loudly, on stderr) rather
+    than blocking the producers, which are observer and poll threads.
+    """
+
+    def __init__(self, sink: Sink, maxsize: int = 4096) -> None:
         self._sink = sink
-        self._queue: queue.Queue[Any] = queue.Queue()
+        self._queue: queue.Queue[Any] = queue.Queue(maxsize=maxsize)
+        self.dropped = 0
         self._thread = threading.Thread(target=self._drain, name="watchglass-log", daemon=True)
         self._thread.start()
 
     def __call__(self, record: dict[str, Any]) -> None:
-        self._queue.put(record)
+        try:
+            self._queue.put_nowait(record)
+        except queue.Full:
+            self.dropped += 1
+            if sys.stderr is not None and (self.dropped == 1 or self.dropped % 1000 == 0):
+                print(f"watchglass log: dropping records behind a stalled writer ({self.dropped} dropped)", file=sys.stderr)
 
     def _drain(self) -> None:
         while True:
@@ -142,6 +153,19 @@ class QueueSink:
                     traceback.print_exc()
 
     def close(self, timeout: float = 10.0) -> None:
-        """Deliver everything queued so far, then stop the writer thread."""
-        self._queue.put(_STOP)
+        """Deliver everything queued so far, then stop the writer thread.
+
+        If the writer is stuck (a wedged disk), close stops waiting at the timeout and says so on
+        stderr, with what is still queued, instead of hanging shutdown or dropping silently.
+        """
+        try:
+            self._queue.put(_STOP, timeout=max(timeout, 0.0))
+        except queue.Full:
+            pass
         self._thread.join(timeout)
+        if self._thread.is_alive() and sys.stderr is not None:
+            print(
+                f"watchglass log: writer still running after {timeout} seconds; "
+                f"{self._queue.qsize()} records still queued, {self.dropped} dropped this run",
+                file=sys.stderr,
+            )

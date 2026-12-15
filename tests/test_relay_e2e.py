@@ -23,6 +23,44 @@ def wait_for(predicate, timeout=90.0):
     return False
 
 
+@pytest.mark.skipif(shutil.which("ssh") is None, reason="needs OpenSSH ssh")
+def test_the_pull_leg_runs_over_a_real_ssh_client(tmp_path, make_watch, xdg):
+    """The relay e2e above drives pull through fake_ssh, which discards ssh's options and host:
+    argv shapes, host-key pinning and identity auth against a real ssh binary and server were
+    unproven. This server executes commands, so the real ssh client runs the helper end to end."""
+    linux1, stage = tmp_path / "linux1", tmp_path / "stage"
+    linux1.mkdir()
+    (tmp_path / "keys1").mkdir()
+    source = ScpServer(linux1, tmp_path / "keys1", chroot=False, exec_commands=True).start()
+    try:
+        ssh_config = tmp_path / "ssh_config"
+        ssh_config.write_text("", encoding="utf-8")
+        isolated = f"['-F', {toml_path(ssh_config)}, '-o', 'IdentityAgent=none'"
+        make_watch(
+            "relay-pull",
+            config=(
+                'interval = "1h"\nrecipe = "pull"\n[settings]\nremote = "u@127.0.0.1"\n'
+                f"remote_dir = {toml_path(linux1)}\nlocal_dir = {toml_path(stage)}\nsettle = '1s'\n"
+                f"port = {source.port}\nidentity = {toml_path(source.client_key)}\n"
+                f"known_hosts = {toml_path(source.known_hosts)}\nremote_python = {literal(PY)}\n"
+                f"ssh_options = {isolated}]\n"
+            ),
+        )
+        records = []
+        service = Service(paths=xdg, config_path=xdg.config_file, sink=records.append)
+        service.start()
+        try:
+            data = os.urandom(50_000)
+            (linux1 / "export-1.tar.gz").write_bytes(data)
+            arrived = wait_for(lambda: (stage / "export-1.tar.gz").exists() and (stage / "export-1.tar.gz").read_bytes() == data)
+            problems = [r for r in records if r["level"] in ("WARNING", "ERROR", "CRITICAL")]
+            assert arrived, problems
+        finally:
+            service.stop()
+    finally:
+        source.stop()
+
+
 def test_relay_moves_a_file_from_linux1_to_linux2(tmp_path, make_watch, xdg, monkeypatch):
     linux1, linux2, stage = tmp_path / "linux1", tmp_path / "linux2", tmp_path / "stage"
     for directory in (linux1, linux2, tmp_path / "keys1", tmp_path / "keys2"):

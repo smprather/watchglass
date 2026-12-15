@@ -28,6 +28,7 @@ from watchglass.config import Command, EnvironmentFileError, ExitCodes, WatchCon
 from watchglass.durations import format_duration
 from watchglass.hooks import CHECK
 from watchglass.locks import hold_lock
+from watchglass.platform import CappedPipeReader as _Reader
 from watchglass.platform import HookProcess
 from watchglass.protocol import PROTOCOL_VERSION, decode_lines, normalize_payload
 from watchglass.rejections import rejection_reason
@@ -95,49 +96,7 @@ class HookResult:
         return record
 
 
-class _Reader(threading.Thread):
-    """Drains one pipe. With a limit, keeps only the first and last limit/2 bytes."""
-
-    def __init__(self, stream: IO[bytes], limit: int | None) -> None:
-        super().__init__(daemon=True)
-        self._stream = stream
-        self._limit = limit
-        self.head = bytearray()
-        self.tail = bytearray()
-        self.total = 0
-
-    def run(self) -> None:
-        fd = self._stream.fileno()
-        try:
-            while chunk := os.read(fd, 65536):
-                self.total += len(chunk)
-                if self._limit is None:
-                    self.head += chunk
-                    continue
-                half = max(self._limit // 2, 1)
-                room = half - len(self.head)
-                if room > 0:
-                    self.head += chunk[:room]
-                    chunk = chunk[room:]
-                if chunk:
-                    self.tail += chunk
-                    if len(self.tail) > half:
-                        del self.tail[:-half]
-        finally:
-            self._stream.close()
-
-    def raw(self) -> bytes:
-        return bytes(self.head) + bytes(self.tail)
-
-    def text(self) -> tuple[str, bool]:
-        omitted = self.total - len(self.head) - len(self.tail)
-        head = self.head.decode("utf-8", errors="replace")
-        tail = self.tail.decode("utf-8", errors="replace")
-        if omitted <= 0:
-            return (bytes(self.head) + bytes(self.tail)).decode("utf-8", errors="replace"), False
-        return f"{head}\n…[{omitted} bytes omitted]…\n{tail}", True
-
-
+# _Reader is platform.CappedPipeReader now (ctx.run drains through it too).
 class _MessageReader(threading.Thread):
     """Reads the worker's JSON-line messages as they arrive.
 
@@ -355,6 +314,7 @@ class Runner:
         self._active: set[HookProcess] = set()
         self._active_lock = threading.Lock()
         self._closing = False
+        self.leaked_readers = 0  # reader threads still blocked on a pipe after supervision gave up
 
     def terminate_all(self) -> None:
         """Stop every running hook gracefully (POSIX SIGTERM; immediately on Windows)."""
@@ -468,7 +428,10 @@ class Runner:
             except subprocess.TimeoutExpired:
                 pass
             process.kill()
-            process.popen.wait()
+            try:
+                process.popen.wait(timeout=DRAIN_GRACE)
+            except subprocess.TimeoutExpired:
+                pass  # a process that will not die even SIGKILLed (uninterruptible sleep): bounded anyway
         drain_until = time.monotonic() + DRAIN_GRACE
         for reader in readers:
             reader.join(max(drain_until - time.monotonic(), 0.0))
@@ -477,6 +440,19 @@ class Runner:
             process.kill()
             for reader in readers:
                 reader.join(DRAIN_GRACE)
+        stuck = [reader for reader in readers if reader.is_alive()]
+        if stuck:
+            # A grandchild escaped the process group (setsid) holding the pipe: its reader thread is
+            # blocked in os.read and cannot be woken from here, but every wait above is bounded, the
+            # pipes are closed out from under them, and the leak is counted instead of silent.
+            for reader in stuck:
+                self.leaked_readers += 1
+                stream = getattr(reader, "_stream", None)
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
         return process.popen.returncode, timed_out
 
     def _captured(self, out: _Reader, err: _Reader, returncode: int, started: float) -> dict[str, Any]:

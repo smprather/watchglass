@@ -48,6 +48,7 @@ from watchglass.ctx import LEDGER_NAME
 from watchglass.durations import DurationError, format_duration, parse_duration
 from watchglass.hooks import HOOK_NAMES, WATCH_PY
 from watchglass.paths import Paths
+from watchglass.remote import ssh_option_problem
 from watchglass.transfer import parse_endpoint, with_known_hosts
 
 CONFIG_NAME = "config.toml"
@@ -184,6 +185,11 @@ def _recipe_settings(collector: _Collector, recipe: str, raw: Mapping[str, Any],
                 topic="recipes",
             )
             continue
+        if name == "ssh_options" and converted:
+            problem = ssh_option_problem(converted)
+            if problem is not None:
+                collector.add(f"'ssh_options': {problem}", key=name, table="settings", topic="recipes")
+                continue
         values[name] = converted
     for name in _RECIPE_REQUIRED[recipe]:
         if values.get(name) in (None, ""):
@@ -651,6 +657,11 @@ def _observer(collector: _Collector, name: str, raw: dict[str, Any], watch_dir: 
                 topic="observers",
             )
             continue
+        if key_name == "ssh_options" and converted:
+            problem = ssh_option_problem(converted)
+            if problem is not None:
+                collector.add(f"'ssh_options': {problem}", key=key_name, table=table, topic="observers")
+                continue
         values[key_name] = converted
     if kind == "remote_files" and "heartbeat_timeout" in values:
         heartbeat = values.get("heartbeat", by_name["heartbeat"].default)
