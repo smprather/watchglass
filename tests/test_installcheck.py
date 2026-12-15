@@ -72,8 +72,8 @@ def test_the_version_must_match_as_a_whole_word():
 def test_pywinpty_is_a_default_windows_dependency():
     """Every Windows install gets pywinpty; the `conpty` extra stays as an alias (issue 17)."""
     project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text(encoding="utf-8"))["project"]
-    assert "pywinpty>=2; sys_platform == 'win32'" in project["dependencies"]
-    assert project["optional-dependencies"]["conpty"] == ["pywinpty>=2; sys_platform == 'win32'"]
+    assert "pywinpty>=2,<4; sys_platform == 'win32'" in project["dependencies"]
+    assert project["optional-dependencies"]["conpty"] == ["pywinpty>=2,<4; sys_platform == 'win32'"]
 
 
 def test_project_is_published_as_watchglass():

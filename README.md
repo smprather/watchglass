@@ -57,10 +57,26 @@ watchglass docs agent     # the contract for writing a watch (start here)
 watchglass docs --all     # everything
 ```
 
+## Rolling back
+
+PyPI releases cannot be replaced, only yanked, so a bad release is rolled back by installing the previous
+version and restarting the service:
+
+```sh
+watchglass stop
+uv tool install watchglass==<previous version>   # for example watchglass==2026.11.17
+watchglass start                                 # or: watchglass restart
+```
+
+Config and state written by the newer version are left in place. Watches are plain files, and the on-disk
+formats (config keys, checkpoints, ledgers) have only ever been extended additively within a release line,
+but a key the older version does not know is reported as a problem at load rather than silently dropped:
+run `watchglass validate <watch>` after a rollback if anything looks wrong.
+
 ## Development
 
 ```sh
-uv sync
+uv sync --frozen
 uv run pytest -q
 uv run ruff check src tests
 uv run ty check src     # types; the tests are typed only as far as ruff and pytest require

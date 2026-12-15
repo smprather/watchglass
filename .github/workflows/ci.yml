@@ -5,9 +5,14 @@ on:
     branches: [main, "watchglass-*"]
     tags: ["v*"]
   pull_request:
+  workflow_call:  # publish.yml calls this as its test gate, so a tag cannot ship untested
 
 permissions:
   contents: read  # the jobs only read the repository (and, on a release tag, that is all they need)
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}  # a newer push supersedes a branch run; tags never cancel
 
 jobs:
   test:
@@ -15,8 +20,9 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python: ["3.12", "3.14"]
+        python: ["3.12", "3.13", "3.14"]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     env:
       UV_PYTHON: ${{ matrix.python }}
     steps:
@@ -24,7 +30,9 @@ jobs:
         with:
           persist-credentials: false  # nothing here pushes
       - uses: astral-sh/setup-uv@05273c154d09957eb9a2377d9c988fbda431d1c5  # pi-lens-ignore: zizmor:cache-poisoning -- v6.4.0 pinned; only this repository's pushes write the cache, and a fork's pull request cannot write the base branch's
-      - run: uv sync
+        with:
+          version: "0.13.10"  # the uv binary is pinned too: SHA-pinning the action alone installs whatever uv is current
+      - run: uv sync --frozen
       - if: runner.os == 'Linux'
         run: sudo apt-get install -y expect  # tests/test_examples.py runs the greet-once example for real
       - run: uv run pytest -q -ra
@@ -35,6 +43,7 @@ jobs:
 
   windows-integration:
     runs-on: windows-latest
+    timeout-minutes: 20
     env:
       UV_PYTHON: "3.12"
       WATCHGLASS_WINDOWS_INTEGRATION: "1"
@@ -43,12 +52,15 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@05273c154d09957eb9a2377d9c988fbda431d1c5  # pi-lens-ignore: zizmor:cache-poisoning -- v6.4.0 pinned; only this repository's pushes write the cache, and a fork's pull request cannot write the base branch's
-      - run: uv sync
+        with:
+          version: "0.13.10"
+      - run: uv sync --frozen
       - run: uv run pytest -q tests/test_windows_integration.py -ra
 
   remote-watcher-python-3-6:
     runs-on: ubuntu-latest
-    container: python:3.6-slim
+    timeout-minutes: 10
+    container: python:3.6-slim@sha256:2cfebc27956e6a55f78606864d91fe527696f9e52a724e6f9702b5f9602d0474  # digest-pinned: the tag is mutable and this job is the only guard that the watcher parses on old remotes
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2, pinned to a commit
         with:

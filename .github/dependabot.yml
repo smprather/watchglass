@@ -1,0 +1,12 @@
+version: 2
+updates:
+  - package-ecosystem: "github-actions"  # the SHA pins in ci.yml/publish.yml get reviewable update PRs instead of rotting
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    limit: 5
+  - package-ecosystem: "uv"  # lockfile updates land as PRs a human can read, including across the dependency caps
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    limit: 5
