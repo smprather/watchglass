@@ -13,7 +13,8 @@ import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from watchglass import __version__, platform, systemd, winsched
+from watchglass import platform, systemd, winsched
+from watchglass._version import __version__
 
 
 def uv_cache_dirs(env: Mapping[str, str]) -> list[Path]:

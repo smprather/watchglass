@@ -1,6 +1,6 @@
 [project]
 name = "watchglass"
-version = "2026.11.17"
+dynamic = ["version"]  # single-sourced from src/watchglass/_version.py (see [tool.hatch.version])
 description = "Poll conditions and run actions, from login onward."
 readme = "README.md"
 requires-python = ">=3.12,<3.15"
@@ -52,6 +52,9 @@ watchglass = "watchglass.cli:main"
 [build-system]
 requires = ["hatchling>=1.27,<2"]
 build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/watchglass/_version.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/watchglass"]

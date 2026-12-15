@@ -8,12 +8,14 @@ import re
 import sys
 import textwrap
 from collections.abc import Callable
-from typing import Any, TextIO
+from pathlib import Path
+from typing import Any, NoReturn, TextIO
 
 from rich.console import Console
 from rich.text import Text
 
 from watchglass.durations import format_duration
+from watchglass.logstore import LogWriter, make_record
 from watchglass.runner import FAILED_STATUSES
 
 LEVEL_STYLES = {"DEBUG": "dim", "INFO": "", "WARNING": "yellow", "ERROR": "red", "CRITICAL": "bold red"}
@@ -80,6 +82,33 @@ def make_console(*, stderr: bool = False) -> Console:
             soft_wrap=True,
         )
     return Console(file=stream, highlight=False, markup=False, emoji=False)
+
+
+_LOG_FILE: Path | None = None
+
+
+def set_log_file(path: Path) -> None:
+    """Where `fail` leaves its reason when there is no console (pythonw): the service log file."""
+    global _LOG_FILE
+    _LOG_FILE = path
+
+
+def fail(message: str) -> NoReturn:
+    """Print a fatal CLI error and exit 1; under pythonw (no console) the reason goes to the log instead.
+
+    This is cli.py's old `_fail`, moved here so install/service-control/kit helpers can fail without
+    importing the cli module. cli.py aliases it back as `_fail` for its own commands.
+    """
+    if sys.stderr is not None:
+        make_console(stderr=True).print(message)
+    elif _LOG_FILE is not None:
+        try:
+            LogWriter(_LOG_FILE, max_bytes=10_000_000, backups=10).write(
+                make_record("cli.error", level="CRITICAL", error=message, argv=sys.argv[1:])
+            )
+        except OSError:
+            pass
+    raise SystemExit(1)
 
 
 def _condition(value: Any) -> str:

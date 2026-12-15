@@ -12,23 +12,23 @@ import math
 import os
 import shutil
 import signal
-import socket
-import subprocess
 import sys
-import tempfile
 import threading
 import time
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NoReturn, cast
+from typing import Any, cast
 
 import rich_click as click
 from rich.markdown import Markdown
 
-from watchglass import __version__, installcheck, platform, systemd, transfer, winsched
+from watchglass import install as install_mod
+from watchglass import service_control, systemd, winsched
+from watchglass._version import __version__
 from watchglass.alertstore import clear_alerts
+from watchglass.clitypes import DURATION
 from watchglass.config import (
     ConfigError,
     Discovery,
@@ -51,14 +51,15 @@ from watchglass.control import (
     rename_watch,
     require_known,
 )
-from watchglass.ctx import CommandFailed
-from watchglass.durations import DurationError, parse_duration
+from watchglass.install import _shell_reason  # noqa: F401  (re-exported: tests pin cli._shell_reason)
+from watchglass.kit import kit
 from watchglass.locks import LockBusy, hold_state_locks
 from watchglass.logquery import LogFilter, follow_log, parse_when, select_records
-from watchglass.logstore import LogWriter, QueueSink, fan_out, level_filter, make_record
+from watchglass.logstore import LogWriter, QueueSink, fan_out, level_filter
 from watchglass.observers import build_observer, stop_all
 from watchglass.offline import iso_time, read_offline
-from watchglass.output import NORMAL, VERBOSE, ConsolePrinter, make_console, plain_output, use_utf8_output
+from watchglass.output import NORMAL, VERBOSE, ConsolePrinter, make_console, plain_output, set_log_file, use_utf8_output
+from watchglass.output import fail as _fail
 from watchglass.paths import (
     PathError,
     Paths,
@@ -69,7 +70,7 @@ from watchglass.paths import (
 )
 from watchglass.pollengine import Fake, PollEngine, PollReport, parse_fakes
 from watchglass.reference import UnknownTopic, render_all, render_topic, topic_index
-from watchglass.runner import DRAIN_GRACE, KILL_GRACE, Runner
+from watchglass.runner import Runner
 from watchglass.service import Service
 from watchglass.state import initial_state
 from watchglass.statusview import (
@@ -78,7 +79,6 @@ from watchglass.statusview import (
     local_service_problem,
     local_service_running,
     read_runtime_service_owner,
-    read_service_status,
     read_status,
     service_running,
 )
@@ -102,9 +102,6 @@ _PLAIN_BOXES: dict[str, Any] = {
     "style_options_panel_box": "SIMPLE_HEAD",
     "style_errors_panel_box": "SIMPLE_HEAD",
 }
-_LOG_FILE: Path | None = None
-
-
 def help_config(plain: bool) -> click.RichHelpConfiguration:
     if plain:
         return click.RichHelpConfiguration(
@@ -126,35 +123,6 @@ class App:
         return load_global_config(self.config_path, self.paths)
 
 
-class DurationType(click.ParamType):
-    """A duration such as 30s, 5m, 1h30m or a number of seconds."""
-
-    name = "duration"
-
-    def convert(self, value, param, ctx):
-        if isinstance(value, (int, float)):
-            return float(value)  # pi-lens-ignore: unchecked-numeric-parse-python -- guarded by the isinstance above
-        try:
-            return parse_duration(value)
-        except DurationError as exc:
-            self.fail(str(exc), param, ctx)
-
-
-DURATION = DurationType()
-
-
-def _fail(message: str) -> NoReturn:
-    if sys.stderr is not None:
-        make_console(stderr=True).print(message)
-    elif _LOG_FILE is not None:
-        # pythonw (Windows logon task): there is no console, so leave the reason in the log.
-        try:
-            LogWriter(_LOG_FILE, max_bytes=10_000_000, backups=10).write(
-                make_record("cli.error", level="CRITICAL", error=message, argv=sys.argv[1:])
-            )
-        except OSError:
-            pass
-    raise SystemExit(1)
 
 
 def _load_one(app: App, name: str) -> tuple[GlobalConfig, WatchConfig]:
@@ -202,12 +170,11 @@ def cli(ctx: click.Context, config_path: Path | None) -> None:
 
     Writing or fixing a watch? Read `watchglass docs agent` first, or `watchglass docs --all` for the complete reference.
     """
-    global _LOG_FILE
     try:
         paths = resolve_paths()
     except PathError as exc:
         _fail(str(exc))
-    _LOG_FILE = paths.log_file
+    set_log_file(paths.log_file)
     ctx.obj = App(paths=paths, config_path=config_path or paths.config_file, config_explicit=config_path is not None)
 
 
@@ -850,109 +817,6 @@ def init(app: App) -> None:
     click.echo("next: watchglass new <name>, then watchglass install to start the service at login")
 
 
-def _systemctl_or_fail(*args: str) -> None:
-    try:
-        completed = systemd.systemctl(*args)
-    except OSError as exc:
-        _fail(f"cannot run systemctl: {exc}")
-    if completed.returncode != 0:
-        _fail(f"systemctl --user {' '.join(args)} failed ({completed.returncode}): {completed.stderr.strip()}")
-
-
-def _on_windows() -> bool:
-    return platform.IS_WINDOWS
-
-
-def _last_line(text: str) -> str:
-    lines = [line for line in text.strip().splitlines() if line.strip()]
-    return lines[-1] if lines else "no details"
-
-
-def _shell_reason(result: subprocess.CompletedProcess[str]) -> str:
-    """What PowerShell last said, preferring its error stream: never a bare `no details` (issue 32)."""
-    for stream in (result.stderr, result.stdout):
-        tail = _last_line(stream)
-        if tail != "no details":
-            return tail
-    return f"exit code {result.returncode}"
-
-
-def _install_windows(app: App, dry_run: bool) -> None:
-    custom_config = app.config_path.resolve() if app.config_path != app.paths.config_file else None
-    executable = winsched.pythonw()
-    arguments = winsched.run_arguments(custom_config)
-    register = winsched.register_script(executable, arguments)
-    shortcut = winsched.shortcut_script(executable, arguments)
-    if dry_run:
-        click.echo("would run in PowerShell:\n")
-        click.echo(register)
-        click.echo("\nand, if Task Scheduler refuses and no task exists, create a Startup-folder shortcut:\n")
-        click.echo(shortcut)
-        return
-    result = winsched.run_powershell(register)
-    registered = result.returncode == 0
-    recovered = False
-    if not registered:
-        state = winsched.run_powershell(winsched.task_state_script())
-        answer = state.stdout.strip()
-        if answer == "present":
-            # The task is there even though the script reported a problem: keeping it is the only way to
-            # avoid two autostart entries racing for the same state at logon (issue 32).
-            registered = recovered = True
-            winsched.run_powershell(winsched.remove_shortcut_script())
-        elif answer != "absent":
-            _fail(
-                f"Task Scheduler refused ({_shell_reason(result)}), and whether the task exists could not be "
-                f"checked ({_shell_reason(state)}); not creating a Startup-folder shortcut, because two autostart "
-                "entries would race. Remove or fix the task, then try again"
-            )
-    if registered:
-        started = winsched.run_powershell(winsched.start_script())
-        if started.returncode == 0:
-            started_text = "started it"
-        else:
-            started_text = (
-                f"could not start it now ({_shell_reason(started)}); it will start at the next logon"
-            )
-        if recovered:
-            click.echo(
-                f"Task Scheduler reported a problem ({_shell_reason(result)}), but the task "
-                f"'{winsched.TASK_NAME}' is registered; {started_text}"
-            )
-        else:
-            click.echo(
-                f"registered Task Scheduler task '{winsched.TASK_NAME}' (at logon, restarted on failure); "
-                f"{started_text}"
-            )
-    else:
-        click.echo(f"Task Scheduler refused ({_shell_reason(result)}); using a Startup-folder shortcut instead")
-        fallback = winsched.run_powershell(shortcut)
-        if fallback.returncode != 0:
-            _fail(f"could not create the Startup-folder shortcut either: {_shell_reason(fallback)}")
-        click.echo("created a Startup-folder shortcut (watchglass.lnk) and started watchglass")
-    click.echo("check it with: watchglass status")
-
-
-def _install_problem(force: bool) -> str | None:
-    """Why the login service would break, or None (see watchglass.installcheck)."""
-    argv = installcheck.service_check_argv()
-    if not force:
-        caches, temp = installcheck.uv_cache_dirs(os.environ), Path(tempfile.gettempdir())
-        reason = installcheck.transient_reason(Path(sys.prefix), cache_dirs=caches, temp_dir=temp)
-        reason = reason or installcheck.transient_reason(
-            Path(argv[0]), cache_dirs=caches, temp_dir=temp, subject="the program the login service would run"
-        )
-        if reason is not None:
-            return (
-                f"{reason}, and the login service would stop working when it disappears. Install watchglass for good "
-                "with `uv tool install watchglass` and run `watchglass install` from there (or pass --force)."
-            )
-    problem = installcheck.verify_command(argv, os.environ)
-    if problem is not None:
-        return f"the login service would run a command that does not work: {problem}"
-    return None
-
-
 @cli.command()
 @click.option("--dry-run", is_flag=True, help="Print the unit file and the commands without changing anything.")
 @click.option(
@@ -982,11 +846,11 @@ def install(app: App, dry_run: bool, force: bool) -> None:
 
     Exit status: 0, or 1 if a check fails or systemctl (Task Scheduler) fails.
     """
-    problem = _install_problem(force)
+    problem = install_mod._install_problem(force)
     if problem is not None:
         _fail(problem)
-    if _on_windows():
-        _install_windows(app, dry_run)
+    if install_mod._on_windows():
+        install_mod._install_windows(app, dry_run)
         return
     unit_path = systemd.unit_dir(app.paths) / systemd.UNIT_NAME
     custom_config = app.config_path.resolve() if app.config_path != app.paths.config_file else None
@@ -1000,8 +864,8 @@ def install(app: App, dry_run: bool, force: bool) -> None:
     unit_path.parent.mkdir(parents=True, exist_ok=True)
     unit_path.write_text(text, encoding="utf-8")
     click.echo(f"wrote {unit_path}")
-    _systemctl_or_fail("daemon-reload")
-    _systemctl_or_fail("enable", "--now", systemd.UNIT_NAME)
+    install_mod._systemctl_or_fail("daemon-reload")
+    install_mod._systemctl_or_fail("enable", "--now", systemd.UNIT_NAME)
     click.echo(f"ran: {'; '.join(commands)}")
     click.echo("check it with: systemctl --user status watchglass   and   watchglass status")
     if os.environ.get("SSH_AUTH_SOCK"):
@@ -1021,12 +885,12 @@ def uninstall(app: App) -> None:
 
     Exit status: 0, or 1 if systemctl daemon-reload fails.
     """
-    if _on_windows():
-        if local_service_running(app.paths) and not _request_stop(app.paths, 30.0):
+    if install_mod._on_windows():
+        if local_service_running(app.paths) and not service_control._request_stop(app.paths, 30.0):
             click.echo("warning: the running service did not stop within 30s")
         result = winsched.run_powershell(winsched.unregister_script())
         if result.returncode != 0:
-            _fail(f"could not remove the logon task: {_last_line(result.stderr)}")
+            _fail(f"could not remove the logon task: {install_mod._last_line(result.stderr)}")
         click.echo("removed the logon task and the Startup-folder shortcut (whichever existed)")
         click.echo("watchglass will no longer start at logon")
         return
@@ -1042,7 +906,7 @@ def uninstall(app: App) -> None:
         systemd.systemctl("disable", "--now", systemd.UNIT_NAME)
     except OSError as exc:
         click.echo(f"warning: cannot run systemctl ({exc.strerror or exc}); the unit file is removed")
-    _systemctl_or_fail("daemon-reload")
+    install_mod._systemctl_or_fail("daemon-reload")
     click.echo("watchglass will no longer start at login")
 
 
@@ -1094,101 +958,6 @@ def tui(app: App) -> None:
     run(app.paths, app.config_path)
 
 
-def _request_stop(paths: Paths, timeout: float, *, owner: dict[str, Any] | None = None) -> bool:
-    """Ask the current local service to stop and wait for it to release ownership."""
-    if owner is None:
-        owner = read_runtime_service_owner(paths)
-    if owner:
-        write_json_atomic(paths.stop_request, {"pid": owner["pid"], "locked_at": owner["locked_at"]})
-    else:
-        # Older services accept a request based on its file timestamp.
-        paths.stop_request.write_text(str(time.time()), encoding="utf-8")
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if not local_service_running(paths):
-            return True
-        replacement = read_runtime_service_owner(paths)
-        if replacement and replacement != owner:
-            return True
-        time.sleep(0.2)
-    return False
-
-
-def _stop_service(paths: Paths, timeout: float, *, owner: dict[str, Any] | None = None) -> None:
-    if owner is None:
-        owner = read_runtime_service_owner(paths)
-    problem = local_service_problem(paths)
-    if problem:
-        _fail(problem)
-    if read_runtime_service_owner(paths) != owner:
-        _fail("the service changed while preparing to stop it; check watchglass status")
-    try:
-        stopped = _request_stop(paths, timeout, owner=owner)
-    except OSError as exc:
-        _fail(f"could not request a service stop: {exc}")
-    if not stopped:
-        _fail(f"the service did not stop within {timeout:g}s; see: watchglass logs --since 5m")
-
-
-_DAEMON_START_TIMEOUT = 10.0
-
-
-def _start_detached(app: App, only: tuple[str, ...] = ()) -> None:
-    """Launch the current install and wait for this child's running status and service lock."""
-    paths = app.paths
-    previous = read_service_status(paths)
-    host = socket.gethostname()
-    command = [sys.executable, "-m", "watchglass", "--config", str(app.config_path.absolute()), "run"]
-    for name in only:
-        command.extend(("--watch", name))
-    try:
-        ensure_private_dir(paths.runtime)
-        # A file preserves early CLI errors without leaving a pipe attached to the long-running service.
-        with tempfile.TemporaryFile(dir=paths.runtime) as errors:
-            child = subprocess.Popen(
-                command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors, start_new_session=True,
-            )
-            deadline = time.monotonic() + _DAEMON_START_TIMEOUT
-            ready = False
-            try:
-                while time.monotonic() < deadline and child.poll() is None:
-                    status = read_service_status(paths)
-                    if (
-                        status != previous
-                        and status.get("running")
-                        and status.get("pid") == child.pid
-                        and status.get("host") == host
-                        and local_service_running(paths)
-                    ):
-                        ready = True
-                        click.echo(f"watchglass service started (pid {child.pid})")
-                        return
-                    time.sleep(0.1)
-                exit_code = child.poll()
-            finally:
-                if not ready and child.poll() is None:
-                    child.terminate()
-                    try:
-                        child.wait(timeout=KILL_GRACE + DRAIN_GRACE + 5.0)
-                    except subprocess.TimeoutExpired:
-                        child.kill()
-                        child.wait()
-            errors.seek(0)
-            detail = errors.read().decode("utf-8", errors="replace").strip()
-    except (OSError, PathError) as exc:
-        _fail(f"could not start the watchglass service: {exc}")
-    if detail:
-        _fail(detail)
-    if exit_code is not None:
-        _fail(f"the service exited before startup (exit code {exit_code}); see: watchglass logs --since 5m")
-    _fail(f"the service did not start within {_DAEMON_START_TIMEOUT:g}s; see: watchglass logs --since 5m")
-
-
-def _require_detached_support() -> None:
-    if platform.IS_WINDOWS:
-        _fail("detached start and restart require POSIX; use watchglass install on Windows")
-
-
 @cli.command()
 @click.pass_obj
 def start(app: App) -> None:
@@ -1199,8 +968,8 @@ def start(app: App) -> None:
 
     Exit status: 0 when ready, 1 if already running or startup fails.
     """
-    _require_detached_support()
-    _start_detached(app)
+    service_control._require_detached_support()
+    service_control._start_detached(app)
 
 
 def _positive_stop_timeout(_ctx: click.Context, _param: click.Parameter, timeout: float) -> float:
@@ -1225,7 +994,7 @@ def restart(app: App, timeout: float) -> None:
 
     Exit status: 0 when the replacement is ready, 1 if stop or startup fails.
     """
-    _require_detached_support()
+    service_control._require_detached_support()
     only: tuple[str, ...] = ()
     if service_running(app.paths):
         problem = local_service_problem(app.paths)
@@ -1255,8 +1024,8 @@ def restart(app: App, timeout: float) -> None:
                     load_watch_config(discovery.watches[name], config.defaults)
             except ConfigError as exc:
                 _fail("\n".join(str(problem) for problem in exc.problems))
-        _stop_service(app.paths, timeout, owner=owner)
-    _start_detached(app, only)
+        service_control._stop_service(app.paths, timeout, owner=owner)
+    service_control._start_detached(app, only)
 
 
 @cli.command()
@@ -1271,150 +1040,11 @@ def stop(app: App, timeout: float) -> None:
 
     Exit status: 0 when the service has stopped, 1 if none is running or it did not stop in time.
     """
-    _stop_service(app.paths, timeout)
+    service_control._stop_service(app.paths, timeout)
     click.echo("watchglass service stopped")
 
 
-def _scp_options(function):
-    """The scp options every `watchglass kit` transfer accepts."""
-    decorators = [
-        click.option("--protocol", type=click.Choice(transfer.PROTOCOLS), default="scp", show_default=True,
-                     help="scp: the classic protocol, which scp-only servers accept (adds -O on OpenSSH 9+). "
-                     "sftp: needs OpenSSH 9+, and is required for two remote endpoints."),
-        click.option("--password-env", metavar="VAR",
-                     help="Name of the environment variable holding the password (given to scp through SSH_ASKPASS; "
-                     "never pass the password itself). Default: key authentication only (BatchMode)."),
-        click.option("--password-mode", type=click.Choice(transfer.PASSWORD_MODES), default="askpass", show_default=True,
-                     help="askpass: the password goes through SSH_ASKPASS. conpty: type it at a Windows "
-                     "pseudo-console instead, for servers that refuse askpass (needs password_env and Windows, "
-                     "where pywinpty installs by default; watchglass[conpty] still works as an alias)."),
-        click.option("--identity", type=click.Path(dir_okay=False), help="Private key file for ssh -i (only this key is offered)."),
-        click.option("--known-hosts", type=click.Path(dir_okay=False),
-                     help="known_hosts file to check the host key against. Unknown host keys are always refused."),
-        click.option("--port", type=click.IntRange(1, 65535), help="ssh port for user@host:path endpoints (scp -P)."),
-        click.option("--preserve-mtime", is_flag=True,
-                     help="scp -p: the destination carries the source's modification and access times, and its "
-                          "mode bits. Needed by anything that diffs two trees by mtime; a destination that refuses "
-                          "the times only warns. Default: the destination gets the transfer time."),
-        click.option("--ssh-option", "ssh_options", multiple=True, metavar="OPTION",
-                     help='An ssh option passed as -o OPTION, e.g. "ProxyJump=bastion" (repeatable).'),
-        click.option("--timeout", type=DURATION, metavar="DURATION", help='Give up after this long, e.g. "10m". Default: no limit (a command hook\'s own timeout still stops it).'),
-    ]
-    for decorator in reversed(decorators):
-        function = decorator(function)
-    return function
-
-
-def _scp(protocol, password_env, password_mode, identity, known_hosts, port, ssh_options, preserve_mtime, timeout) -> transfer.ScpOptions:
-    extra = tuple(item for option in ssh_options for item in ("-o", option))
-    try:
-        return transfer.ScpOptions(
-            protocol=protocol,
-            password_env=password_env,
-            password_mode=password_mode,
-            identity=identity,
-            known_hosts=known_hosts,
-            port=port,
-            ssh_options=extra,
-            preserve_mtime=preserve_mtime,
-            timeout=timeout,
-        )
-    except ValueError as exc:
-        raise click.UsageError(str(exc)) from None
-
-
-def _kit_run(action) -> None:
-    if os.environ.get("WATCHGLASS_HOOK") == "check":
-        _fail("a check must not transfer files; do it in an action (watchglass kit tcp-open is fine in a check)")
-    try:
-        result = action()
-    except ValueError as exc:
-        raise click.UsageError(str(exc)) from None
-    except (CommandFailed, transfer.TransferFailed) as exc:
-        _fail(str(exc))
-    except OSError as exc:
-        _fail(f"{exc.strerror or exc}: {exc.filename}" if exc.filename else str(exc))
-    if result is not None:
-        click.echo(str(result))
-
-
-@cli.group()
-def kit() -> None:
-    """Tools for command hooks: scp transfers and reachability checks (what Python hooks get as ctx.transfer).
-
-    Each subcommand prints its result on stdout and, on failure, the reason on stderr. Endpoints are local
-    paths, user@host:path or scp://user@host:port/path; host keys must already be known. Exit status: 0 on
-    success, 1 on failure, 2 for bad usage. See: watchglass docs transfers.
-    """
-
-
-@kit.command(name="copy")
-@click.argument("source")
-@click.argument("destination")
-@_scp_options
-def kit_copy(source: str, destination: str, **scp) -> None:
-    """Copy one file from SOURCE to DESTINATION with scp (at least one of them remote). Prints nothing.
-
-    Exit status: 0, 1 if scp failed, 2 for bad usage.
-    """
-    options = _scp(**scp)
-    _kit_run(lambda: transfer.copy(source, destination, options=options))
-
-
-@kit.command(name="pull")
-@click.argument("remote")
-@click.argument("local_dir", type=click.Path(file_okay=False))
-@click.option("--size", type=click.IntRange(0), help="Fail unless the pulled file has exactly this many bytes.")
-@click.option("--sha256", metavar="HEX", help="Fail unless the pulled file has this sha256; also lets an identical existing file count as done.")
-@click.option("--on-conflict", type=click.Choice(transfer.CONFLICTS), default="skip-identical", show_default=True,
-              help="When LOCAL_DIR already has the name: skip-identical (no-op if --sha256 matches, else fail), "
-              "rename (NAME-1.ext), overwrite.")
-@click.option("--resume", is_flag=True,
-              help="Continue an unfinished .NAME.part from an earlier attempt (needs protocol=sftp), instead of "
-              "discarding it.")
-@_scp_options
-def kit_pull(remote: str, local_dir: str, size: int | None, sha256: str | None, on_conflict: str, resume: bool,
-             **scp) -> None:
-    """Copy REMOTE into LOCAL_DIR through a hidden .NAME.part file, verify it, then rename it. Prints the final path.
-
-    Exit status: 0, 1 if the copy or a check failed (nothing is left behind), 2 for bad usage.
-    """
-    options = _scp(**scp)
-    _kit_run(lambda: transfer.pull(remote, local_dir, size=size, sha256=sha256, on_conflict=on_conflict,
-                                  resume=resume, options=options))
-
-
-@kit.command(name="push")
-@click.argument("path", type=click.Path(dir_okay=False))
-@click.argument("remote_dir")
-@click.option("--marker", type=click.Choice(transfer.MARKERS), default="sha256", show_default=True,
-              help="After the file, upload NAME.sha256 (sha256sum format) as a completion marker, or none.")
-@click.option("--resume", is_flag=True,
-              help="Continue a partial file an earlier attempt left on the destination (needs protocol=sftp), "
-              "for a server that refuses to overwrite it.")
-@_scp_options
-def kit_push(path: str, remote_dir: str, marker: str, resume: bool, **scp) -> None:
-    """Upload PATH into REMOTE_DIR (user@host:dir), then its .sha256 marker. Prints the remote path.
-
-    Exit status: 0, 1 if scp failed, 2 for bad usage.
-    """
-    options = _scp(**scp)
-    # `push` here is the transfer function, not a method on some other language's object
-    _kit_run(lambda: transfer.push(path, remote_dir, marker=marker, resume=resume, options=options))  # pi-lens-ignore: python-cross-language-method
-
-
-@kit.command(name="tcp-open")
-@click.argument("host")
-@click.option("--port", type=click.IntRange(1, 65535), default=22, show_default=True, help="TCP port to try.")
-@click.option("--timeout", type=DURATION, default="5s", show_default=True, metavar="DURATION", help="How long to wait for the connection.")
-def kit_tcp_open(host: str, port: int, timeout: float) -> None:
-    """Check whether HOST accepts TCP connections on --port. Prints open or closed.
-
-    Exit status: 0 if open, 1 if closed or unreachable, 2 for bad usage.
-    """
-    opened = transfer.tcp_open(host, port, timeout)
-    click.echo("open" if opened else "closed")
-    raise SystemExit(0 if opened else 1)
+cli.add_command(kit)
 
 
 def main() -> None:

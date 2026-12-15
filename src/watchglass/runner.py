@@ -22,7 +22,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import IO, Any, cast
 
-from watchglass import __version__, platform
+from watchglass import platform
+from watchglass._version import __version__
 from watchglass.config import Command, EnvironmentFileError, ExitCodes, WatchConfig, load_environment_file
 from watchglass.durations import format_duration
 from watchglass.hooks import CHECK

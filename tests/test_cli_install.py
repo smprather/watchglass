@@ -116,7 +116,7 @@ def on_windows(monkeypatch, exit_codes=(), task_present=None, stderr="refused by
         code = codes.pop(0) if codes else 0
         return _subprocess.CompletedProcess(["powershell.exe"], code, "", stderr if code else "")
 
-    monkeypatch.setattr(cli_module, "_on_windows", lambda: True)
+    monkeypatch.setattr("watchglass.install._on_windows", lambda: True)
     monkeypatch.setattr(winsched, "run_powershell", fake_powershell)
     return scripts
 
@@ -230,7 +230,7 @@ def test_windows_uninstall_has_one_windows_branch():
     callback = cli_module.uninstall.callback
     assert callback is not None
     source = inspect.getsource(callback)
-    assert source.count("if _on_windows():") == 1
+    assert source.count("_on_windows():") == 1
 
 
 @pytest.mark.posix_only

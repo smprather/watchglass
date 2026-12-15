@@ -19,7 +19,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from watchglass import __version__, platform
+from watchglass import platform
+from watchglass._version import __version__
 from watchglass.ctx import Ctx, PermanentFailure, Unknown
 from watchglass.hooks import CHECK, HOOK_NAMES, WATCH_PY
 from watchglass.protocol import PROTOCOL_VERSION, encode, normalize_payload

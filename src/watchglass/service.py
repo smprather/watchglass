@@ -11,7 +11,7 @@ import traceback
 from collections.abc import Callable, Collection
 from pathlib import Path
 
-from watchglass import __version__
+from watchglass._version import __version__
 from watchglass.alerts import run_alert
 from watchglass.config import (
     CONFIG_NAME,

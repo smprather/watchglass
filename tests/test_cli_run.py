@@ -109,8 +109,9 @@ def test_stop_without_a_service(xdg):
 
 def test_fail_without_a_console_writes_to_the_log(xdg, monkeypatch):
     from watchglass import cli as cli_module
+    from watchglass import output as output_module
 
-    monkeypatch.setattr(cli_module, "_LOG_FILE", xdg.log_file)
+    monkeypatch.setattr(output_module, "_LOG_FILE", xdg.log_file)
     monkeypatch.setattr(sys, "stderr", None)
     with pytest.raises(SystemExit):
         cli_module._fail("broken config: line 3")

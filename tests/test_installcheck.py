@@ -78,9 +78,15 @@ def test_pywinpty_is_a_default_windows_dependency():
 
 def test_project_is_published_as_watchglass():
     """The rename is real in the metadata: name, console script, URLs and version agree."""
-    project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    raw = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text(encoding="utf-8"))
+    project = raw["project"]
     assert project["name"] == "watchglass"
-    assert project["version"] == __version__
+    # The version is single-sourced: pyproject takes it from _version.py, so there is one place to bump.
+    assert project["dynamic"] == ["version"]
+    assert raw["tool"]["hatch"]["version"]["path"] == "src/watchglass/_version.py"
+    from watchglass._version import __version__ as leaf_version
+
+    assert leaf_version == __version__
     assert project["scripts"] == {"watchglass": "watchglass.cli:main"}
     assert project["urls"]["Repository"] == "https://github.com/smprather/watchglass"
 
