@@ -526,7 +526,7 @@ GLOBAL_KEYS = (
         "On Linux this is the hot source for `password_env`; on Windows `setx` values are also read from the "
         "registry.",
     ),
-    Key("alert_command", "command", None, "Run when a watch goes offline or comes back online."),
+    Key("alert_command", "command", None, "Run when a watch goes offline, comes back online, or is degraded by repeated failures."),
 )
 
 GLOBAL_TABLES = {

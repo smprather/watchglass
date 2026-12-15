@@ -107,6 +107,16 @@ def test_stop_without_a_service(xdg):
     assert "no watchglass service is running" in result.output
 
 
+def test_stop_timeout_takes_a_duration_like_every_other_timeout(xdg):
+    """--timeout was raw float seconds while every other timeout in the CLI takes a duration
+    (`30s`, `2m`): `stop --timeout 30s` used to be a usage error."""
+    result = CliRunner().invoke(cli, ["stop", "--timeout", "30s"])
+    assert result.exit_code == 1
+    assert "no watchglass service is running" in result.output
+    bad = CliRunner().invoke(cli, ["stop", "--timeout", "banana"])
+    assert bad.exit_code == 2
+
+
 def test_fail_without_a_console_writes_to_the_log(xdg, monkeypatch):
     from watchglass import cli as cli_module
     from watchglass import output as output_module

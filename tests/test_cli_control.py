@@ -127,12 +127,13 @@ def test_ack_clears_alerts_and_reports_the_count(xdg, make_watch):
 
 def test_ack_needs_a_watch_or_all_and_refuses_both(xdg, make_watch):
     make_watch("a", config='[hooks]\ncheck = ["true"]\n')
+    # usage errors are exit 2 like every other command's, not 1 (which means "the operation failed")
     neither = run("ack")
-    assert neither.exit_code == 1 and "give a watch name or --all" in neither.output
+    assert neither.exit_code == 2 and "give a watch name or --all" in neither.output
     both = run("ack", "a", "--all")
-    assert both.exit_code == 1 and "not both" in both.output
+    assert both.exit_code == 2 and "not both" in both.output
     unknown = run("ack", "nope")
-    assert unknown.exit_code == 1 and "no watch named" in unknown.output.lower()
+    assert unknown.exit_code == 2 and "no watch named" in unknown.output.lower()
 
 
 def test_ack_all_clears_every_watch_and_state_left_by_gone_watches(xdg, make_watch):

@@ -58,5 +58,13 @@ def test_jobs_are_time_bounded():
         assert "timeout-minutes:" in workflow
 
 
+def test_the_package_ships_py_typed_and_the_sdist_skips_the_design_archive():
+    # py.typed is what tells type checkers this package carries its own types; the docs were
+    # claiming it shipped while no marker existed in the source tree or the wheel.
+    assert (ROOT / "src" / "watchglass" / "py.typed").exists()
+    hatch_build = PYPROJECT.get("tool", {}).get("hatch", {}).get("build", {})
+    assert any("docs/superpowers" in pattern for pattern in hatch_build.get("exclude", []))
+
+
 def test_the_remote_watcher_container_is_pinned_by_digest():
     assert "python:3.6-slim@sha256:" in CI

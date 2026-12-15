@@ -56,6 +56,10 @@ build-backend = "hatchling.build"
 [tool.hatch.version]
 path = "src/watchglass/_version.py"
 
+[tool.hatch.build]
+# The design archive under docs/superpowers is project history, not part of the shipped sdist.
+exclude = ["/docs/superpowers/**"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/watchglass"]
 
@@ -87,8 +91,12 @@ src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I"]
+# E501 is advisory only: line-length above is the formatter's target, and lines it cannot wrap
+# (long strings, generated tables) are allowed rather than failed.
 ignore = ["E501"]
 
+# Editor-only configuration: ty (above, in CI) is the type gate; pyright is not a dependency and
+# nothing here runs it. The block only points editors that use pyright at the project venv.
 [tool.pyright]
 venvPath = "."
 venv = ".venv"

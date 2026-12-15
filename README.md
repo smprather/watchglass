@@ -82,7 +82,7 @@ uv run ruff check src tests
 uv run ty check src     # types; the tests are typed only as far as ruff and pytest require
 ```
 
-The design is in `docs/superpowers/specs/`; the implementation plans are in `docs/superpowers/plans/`.
+The original design record is kept for context in `docs/superpowers/specs/` with its implementation plans in `docs/superpowers/plans/`; those documents are historical. The reference docs above are the current contract.
 
 ## License
 

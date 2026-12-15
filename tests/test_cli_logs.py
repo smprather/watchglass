@@ -58,6 +58,20 @@ def test_logs_human_output(xdg):
     assert "on_true → failed (1.00s) watch.py:on_true: boom" in result.output
 
 
+def test_logs_warns_about_a_watch_name_that_does_not_exist(xdg, make_watch):
+    """`logs <watch>` for a mistyped name used to succeed silently with no records, indistinguishable
+    from a quiet watch. It now names the known watches on stderr (records still filter as asked,
+    so logs of a since-deleted watch keep working)."""
+    make_watch("a", config='[hooks]\ncheck = ["true"]\n')
+    seed(xdg)
+    result = run("logs", "ghost")
+    assert result.exit_code == 0, result.output
+    assert "no watch named 'ghost'" in result.output
+    assert "known watches: a" in result.output
+    quiet = run("logs", "a")
+    assert "no watch named" not in quiet.output
+
+
 def test_logs_rejects_a_bad_since(xdg):
     result = run("logs", "--since", "soon")
     assert result.exit_code == 2

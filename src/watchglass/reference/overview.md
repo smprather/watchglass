@@ -30,11 +30,12 @@ watchglass is a command-line tool that starts at login and runs in the backgroun
 
 | Group | Commands |
 |---|---|
-| Run | `run`, `stop` |
-| Develop | `new`, `validate`, `poll` |
-| Inspect | `status`, `logs` |
+| Run | `run`, `start`, `restart`, `stop` |
+| Develop | `new`, `validate`, `poll`, `observe` |
+| Inspect | `status`, `logs`, `tui` |
 | Control | `enable`, `disable`, `poke`, `ack`, `rename` |
 | Setup | `init`, `install`, `uninstall` |
+| Hook tools | `kit` |
 | Reference | `docs` |
 
 Details: `watchglass docs cli`, or `watchglass <command> --help`.

@@ -77,7 +77,6 @@ def trial_delay(retry_after: float, retry_base: float | None, failures: int) -> 
 
 class WatchRunner:
     """Owns one watch's state. poll_once() is synchronous; start() runs it on a thread."""
-    """Owns one watch's state. poll_once() is synchronous; start() runs it on a thread."""
     def __init__(
         self,
         config: WatchConfig,

@@ -28,7 +28,7 @@ from watchglass import install as install_mod
 from watchglass import service_control, systemd, winsched
 from watchglass._version import __version__
 from watchglass.alertstore import clear_alerts
-from watchglass.clitypes import DURATION
+from watchglass.clitypes import DURATION, SECONDS_OR_DURATION
 from watchglass.config import (
     ConfigError,
     Discovery,
@@ -498,6 +498,13 @@ def status(app: App, name: str | None, as_json: bool) -> None:
     Also lists config problems and orphaned state directories (state of a watch that no longer exists).
     The service refreshes this every reload_interval.
 
+    With --json the output is one object: `service` ({running, and when running: pid, host, version,
+    started, updated, config_error}), `watches` (per watch: description, watch_dir, enabled, interval,
+    condition, pending_edge, failures, rejections, offline marker or null, alerts summary or null,
+    last_poll, next_poll, config_error, pending_events, observers, in_flight, transfer, exists,
+    known_to_service), `invalid_watches` (name to error), `problems` (strings) and `orphaned_state`
+    (watch names). Timestamps are RFC 3339 strings.
+
     Exit status: 0, or 1 if NAME is not a known watch.
     """
     try:
@@ -562,6 +569,18 @@ def logs(
         until_time = parse_when(until) if until else None
     except ValueError as exc:
         raise click.BadParameter(str(exc)) from None
+    if name is not None and not as_json:
+        # A mistyped name used to succeed silently with no records, like a quiet watch. Warn (but
+        # still filter as asked: logs of a deleted watch must stay readable, and logs must stay
+        # usable when the config itself is the problem, so a failed discovery just skips the warning).
+        # Not under --json: machine-readable output stays clean.
+        try:
+            known = sorted(discover_watches(app.load_global()).watches)
+        except Exception:
+            known = None
+        if known is not None and name not in known:
+            suffix = f"; known watches: {', '.join(known)}" if known else "; there are no watches"
+            click.echo(f"watchglass logs: no watch named {name!r}{suffix}", err=True)
     log_filter = LogFilter(
         watch=name,
         since=since_time,
@@ -640,18 +659,19 @@ def ack(app: App, name: str | None, all_watches: bool) -> None:
     such a watch as `degraded` until its alerts are acknowledged, even after the failure count resets. This
     clears them, with or without a running service, and the watch polls exactly as it did before.
 
-    Exit status: 0 (also when there was nothing to acknowledge), or 1 if the arguments or NAME are wrong.
+    Exit status: 0 (also when there was nothing to acknowledge), or 2 for bad usage
+    (no name and no --all, both, or a NAME that is not a watch).
     """
     if all_watches and name is not None:
-        _fail("give a watch name or --all, not both")
+        raise click.UsageError("give a watch name or --all, not both")
     if name is None and not all_watches:
-        _fail("give a watch name or --all")
+        raise click.UsageError("give a watch name or --all")
     discovery = _control_setup(app)
     if name is not None:
         try:
             require_known(app.paths, discovery, name)
         except ControlError as exc:
-            _fail(str(exc))
+            raise click.UsageError(str(exc)) from None
         targets = [name]
     else:
         state_root = app.paths.state_home / "watches"
@@ -979,8 +999,8 @@ def _positive_stop_timeout(_ctx: click.Context, _param: click.Parameter, timeout
 
 
 @cli.command()
-@click.option("--timeout", type=float, default=30.0, show_default=True, callback=_positive_stop_timeout,
-              help="Seconds to wait for the service to stop.")
+@click.option("--timeout", type=SECONDS_OR_DURATION, default=30.0, show_default=True, callback=_positive_stop_timeout,
+              help="How long to wait for the service to stop (a duration like 30s, or plain seconds).")
 @click.pass_obj
 def restart(app: App, timeout: float) -> None:
     """Replace an unmanaged service with a detached one on POSIX, or start one if stopped.
@@ -1029,8 +1049,8 @@ def restart(app: App, timeout: float) -> None:
 
 
 @cli.command()
-@click.option("--timeout", type=float, default=30.0, show_default=True, callback=_positive_stop_timeout,
-              help="Seconds to wait for the service to stop.")
+@click.option("--timeout", type=SECONDS_OR_DURATION, default=30.0, show_default=True, callback=_positive_stop_timeout,
+              help="How long to wait for the service to stop (a duration like 30s, or plain seconds).")
 @click.pass_obj
 def stop(app: App, timeout: float) -> None:
     """Ask the running service to stop, and wait until it has. Works on every OS (the way to stop it on Windows).

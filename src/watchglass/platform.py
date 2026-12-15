@@ -498,13 +498,6 @@ _SCRIPT_RUNNERS = {
 }
 
 
-def default_shell() -> list[str]:
-    """The program and leading arguments that run a string hook or a ctx.run string."""
-    if IS_WINDOWS:
-        return [*_POWERSHELL, "-Command"]
-    return ["/bin/sh", "-c"]
-
-
 # Windows PowerShell writes redirected output in the console code page; watchglass reads UTF-8.
 _UTF8_PRELUDE = (
     "try { $utf8 = New-Object System.Text.UTF8Encoding $false; [Console]::OutputEncoding = $utf8; "
