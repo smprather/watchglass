@@ -199,8 +199,19 @@ class WatchglassApp(App[None]):
             "OBS": view.observers_text(row),
             "NOTE": row.note,
         }
-        return [Text(values[column], style=view.state_style(row.state) if column == "STATE" else "")
-                for column in self.table_columns]
+        cells: list[Text] = []
+        for column in self.table_columns:
+            if column == "STATE":
+                cells.append(Text(row.state, style=view.state_style(row.state)))
+            elif column == "WATCH" and view.is_failing(row):
+                # in WATCH, so the badge survives every width tier: a failing watch must not read as green online
+                cell = Text()
+                cell.append("!", style="bold white on red")
+                cell.append(f" {row.name}")
+                cells.append(cell)
+            else:
+                cells.append(Text(values[column]))
+        return cells
 
     def _row_for(self, name: str | None) -> WatchRow | None:
         if name is None or self.status is None:

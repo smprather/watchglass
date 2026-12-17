@@ -7,7 +7,7 @@ description = "Describe what {name} watches in one line"
 interval = "60s"
 # check_timeout = "60s"
 # action_timeout = "60s"
-# max_failures = 5
+# max_failures = 0
 # max_auth_failures = 1
 # retry_after = "1h"
 # python_dependencies = ["requests>=2.32"]
@@ -160,7 +160,7 @@ GLOBAL_CONFIG = '''# watchglass global config. Every key: watchglass docs config
 # interval = "60s"
 # check_timeout = "60s"
 # action_timeout = "60s"
-# max_failures = 5
+# max_failures = 0
 # max_auth_failures = 1
 # retry_after = "1h"
 # initial_condition = false

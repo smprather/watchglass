@@ -115,6 +115,33 @@ def test_the_table_lists_every_watch_with_its_state(xdg, make_watch):
         run_app(monitor, check)
 
 
+def test_a_failing_watch_gets_a_red_badge_next_to_its_name(xdg, make_watch):
+    make_watch("a", config=WATCH_CONFIG)
+    make_watch("b", config=WATCH_CONFIG)
+    make_watch("c", config=WATCH_CONFIG)
+    publish(xdg, status_document(watches={
+        "a": entry(failures=3),
+        "b": entry(last_poll=last_poll(time.time() - 12, outcome="error", failed=True)),
+        "c": entry(),
+    }))
+    monitor = Monitor(xdg, xdg.config_file)
+
+    async def check(app, pilot):
+        table = app.query_one("#watches", DataTable)
+        column = app.table_columns.index("WATCH")
+        cells = [table.get_row_at(index)[column] for index in range(table.row_count)]
+        assert [str(cell) for cell in cells] == ["! a", "! b", "c"]
+        for badge in cells[:2]:
+            spans = [span for span in badge.spans if badge.plain[span.start:span.end] == "!"]
+            assert len(spans) == 1
+            assert "white" in str(spans[0].style) and "red" in str(spans[0].style)
+        assert not cells[2].spans
+
+    with running(xdg):
+        monitor.refresh()
+        run_app(monitor, check)
+
+
 def test_a_stopped_service_is_shown_stale_and_counts_nothing_down(xdg, make_watch):
     make_watch("a", config=WATCH_CONFIG)
     publish(xdg, status_document(watches={"a": entry(next_poll=iso_time(time.time() + 30))}, updated=time.time() - 7200))

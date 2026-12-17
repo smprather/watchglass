@@ -414,6 +414,12 @@ def state_style(state: str) -> str:
     return _STATE_STYLES.get(state, "")
 
 
+def is_failing(row: WatchRow) -> bool:
+    """Whether the watch is currently failing: consecutive failures, or its last poll failed."""
+    last_failed = isinstance(row.last_poll, dict) and row.last_poll.get("failed")
+    return (row.failures or 0) > 0 or bool(last_failed)
+
+
 def condition_text(row: WatchRow) -> str:
     if row.condition is None:
         return "—"

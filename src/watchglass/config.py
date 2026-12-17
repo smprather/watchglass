@@ -384,7 +384,7 @@ class WatchConfig:
     initial_condition: bool = False
     check_timeout: float = 60.0
     action_timeout: float = 60.0
-    max_failures: int = 5
+    max_failures: int = 0
     max_auth_failures: int = 1
     retry_after: float | None = None
     retry_base: float | None = None

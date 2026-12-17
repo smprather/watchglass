@@ -75,8 +75,10 @@ WATCH_KEYS = (
     Key(
         "max_failures",
         "int",
-        5,
-        "Consecutive failed polls before the watch goes offline. 0 disables the limit.",
+        0,
+        "Consecutive failed polls before the watch goes offline. 0 (the default) disables the limit, so a "
+        "transient failure never takes the watch offline: it keeps polling with backoff. Set a positive value "
+        "for a circuit-breaker.",
         True,
     ),
     Key(

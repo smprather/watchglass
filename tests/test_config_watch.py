@@ -23,7 +23,7 @@ def test_empty_config_gives_defaults(tmp_path):
     cfg = load_watch_config(write(tmp_path / "w", ""))
     assert cfg.name == "w"
     assert (cfg.interval, cfg.check_timeout, cfg.action_timeout) == (60.0, 60.0, 60.0)
-    assert cfg.max_failures == 5
+    assert cfg.max_failures == 0
     assert cfg.max_auth_failures == 1
     assert cfg.retry_after is None
     assert cfg.enabled is True and cfg.initial_condition is False

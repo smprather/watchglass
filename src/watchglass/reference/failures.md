@@ -15,7 +15,7 @@ After the k-th consecutive failed poll, the wait before the next poll is
 min(max(interval, 60s) * 2^(k-1), max(interval, 1h))
 ```
 
-With the default `max_failures = 5` the waits are 1m, 2m, 4m and 8m, so a watch goes offline after about 15 minutes of continuous failure whatever its interval. The slow retry keeps a failing `scp` from producing a burst of failed ssh logins, which tools like fail2ban punish with an IP ban. Spacing is not enough when the credential itself is wrong, though: that case is handled before the backoff (see *Rejected credentials and host keys* below).
+By default `max_failures = 0`: an occasional transient failure (a VPN hiccup, a connection reset, a timeout) never takes a watch offline. It keeps polling, with the backoff above capped at 1h, until a poll succeeds. A watch that sets, for example, `max_failures = 5` waits 1m, 2m, 4m and 8m and so goes offline after about 15 minutes of continuous failure whatever its interval. The slow retry keeps a failing `scp` from producing a burst of failed ssh logins, which tools like fail2ban punish with an IP ban. Spacing is not enough when the credential itself is wrong, though: that case is handled before the backoff (see *Rejected credentials and host keys* below).
 
 ## Permanent failures from Python hooks
 
@@ -60,7 +60,7 @@ A *file-level* `Permission denied` names a path (`/in/a.bin: Permission denied`)
 is an outage (`Connection refused`, a timeout, DNS). Those keep the ordinary backoff and trial polls.
 
 The first rejection (`max_auth_failures = 1`, the default; `0` disables this) parks the watch **at once**, even
-with `max_failures = 5`:
+though the default `max_failures = 0` means transient failures never park it:
 
 - it goes offline with `permanent = true` in `offline.json`, and its reason says what to fix, e.g.
   `authentication failed; fix the credential, then: watchglass enable NAME`;
@@ -99,7 +99,7 @@ the check answered resets the failure count, and with it the accordion. Without 
 
 ## Going offline
 
-When the failure count reaches `max_failures` (default 5; `0` means never):
+When the failure count reaches `max_failures` (0 by default, which means never — set a positive value to use this circuit-breaker):
 
 - the watch stops polling;
 - `offline.json` is written to its state directory (`$XDG_STATE_HOME/watchglass/watches/<name>/offline.json`) with the reason, the time and a summary of the last failure, so restarting the service does not quietly resume it;

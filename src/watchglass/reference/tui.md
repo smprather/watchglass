@@ -15,7 +15,9 @@ up only if an existing field changes meaning, so a consumer can rely on the ones
 - **The banner**: whether the service is running, its host, pid and version, and how old the status is. When the
   service is not running — or its status is more than a few seconds old — the age is marked stale, `NEXT` shows
   `—` instead of a countdown, and the rest is the last known status.
-- **The table**: one row per watch. `WATCH`; `STATE` (`online`, `degraded`, `waiting`, `polling`, `transferring`,
+- **The table**: one row per watch. `WATCH` (a failing watch — `FAIL` above 0, or its last poll failed — gets a
+  red-background, white-foreground `!` before its name, in every width tier, so it does not read as a plain green
+  `online` between retries); `STATE` (`online`, `degraded`, `waiting`, `polling`, `transferring`,
   `offline`, `parked`, `idle`, `invalid`, `orphaned`); `COND`; `FAIL`; `LAST` (outcome and age); `NEXT` (a
   countdown, `due`, or `retry …` for an offline watch); `OBS` (running observers); and `NOTE`, the first thing
   that is wrong: an invalid config, a config error, a missing directory, orphaned state, `1 alert: <message>
