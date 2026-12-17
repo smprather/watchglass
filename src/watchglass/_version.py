@@ -5,4 +5,4 @@ Keeping __version__ out of __init__ is what lets __init__ stay lazy: submodules 
 `from watchglass import platform` no longer depend on statement ordering inside __init__.
 """
 
-__version__ = "2026.11.17"
+__version__ = "2026.12.17"
