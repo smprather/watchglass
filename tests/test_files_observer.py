@@ -80,6 +80,7 @@ def test_reports_settled_files_once(tmp_path, make_watch, xdg):
     assert started["kind"] == "files" and started["native"] is True
 
 
+@pytest.mark.posix_only
 def test_a_non_utf8_name_is_skipped_once_and_never_crashes_the_observer(tmp_path, make_watch, xdg):
     """A surrogateescape filename used to raise in emit after being marked reported: no crash record,
     no good events after it, and the event lost silently on every restart."""

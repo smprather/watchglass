@@ -71,7 +71,7 @@ jobs:
   remote-watcher-python-3-6:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    container: python:3.6-slim@sha256:2cfebc27956e6a55f78606864d91fe527696f9e52a724e6f9702b5f9602d0474  # digest-pinned: the tag is mutable and this job is the only guard that the watcher parses on old remotes
+    container: python:3.6-slim@sha256:28028f6c3ce569a6405909ca76e85469fbb85c9ee93acd2fe5fe13f5e5e2c412  # amd64 digest of python:3.6-slim, pinned: the tag is mutable and this job is the only guard that the watcher parses on old remotes
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2, pinned to a commit
         with:

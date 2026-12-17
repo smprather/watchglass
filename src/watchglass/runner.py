@@ -448,7 +448,11 @@ class Runner:
             for reader in stuck:
                 self.leaked_readers += 1
                 stream = getattr(reader, "_stream", None)
-                if stream is not None:
+                # Close the pipe out from under a POSIX reader; on Windows closing an fd another
+                # thread is reading blocks until that read returns, which would hang supervision
+                # on the very writer that escaped. There the daemon reader closes its own stream
+                # when the pipe finally ends.
+                if stream is not None and not platform.IS_WINDOWS:
                     try:
                         stream.close()
                     except OSError:

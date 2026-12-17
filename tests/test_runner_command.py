@@ -71,7 +71,9 @@ def test_supervise_never_hangs_on_a_reader_whose_writer_escaped():
         runner._supervise(process, [reader], timeout=0.1)
         assert time.monotonic() - start < 20
         assert process.killed
-        assert stream.closed
+        # POSIX closes the stuck reader's pipe here; Windows cannot close an fd being read without
+        # blocking, so its reader closes the stream itself once the write end goes away (finally below).
+        assert stream.closed or IS_WINDOWS
         assert runner.leaked_readers >= 1
     finally:
         os.close(write_fd)  # let the blocked reader thread finish so the test process can exit

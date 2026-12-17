@@ -70,6 +70,7 @@ def test_atomic_writes_fsync_the_parent_directory(tmp_path, monkeypatch):
     assert target.read_text(encoding="utf-8")
 
 
+@pytest.mark.posix_only
 def test_ensure_private_dir_creates_mode_700(tmp_path):
     target = tmp_path / "a" / "b"
     ensure_private_dir(target)
