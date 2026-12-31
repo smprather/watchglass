@@ -417,18 +417,19 @@ def test_snapshot(make_watch, runner_for):
 
 
 def test_thread_loop_polls_and_stops(make_watch, runner_for):
-    watch_dir = make_watch("w", config='interval = "1s"\n[hooks]\ncheck = "echo x >> polls"\n')
+    check = py('with open("polls", "ab") as out: out.write(b"x")')
+    watch_dir = make_watch("w", config=f'interval = "1s"\n[hooks]\ncheck = {check}\n')
+    polls = watch_dir / "polls"
     runner = runner_for(watch_dir, [], [], time.time)
     runner.start()
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
-        polls = watch_dir / "polls"
-        if polls.exists() and len(polls.read_text().splitlines()) >= 2:
+        if polls.exists() and polls.stat().st_size >= 2:
             break
         time.sleep(0.1)
     runner.stop()
     assert runner.join(10) is True
-    assert len((watch_dir / "polls").read_text().splitlines()) >= 2
+    assert polls.read_bytes().startswith(b"xx")
 
 
 def test_missing_watch_dir_is_not_polled(xdg, make_watch, runner_for):
