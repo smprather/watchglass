@@ -1,9 +1,17 @@
 import io
 import sys
+from datetime import date
 
 from watchglass.output import format_record, plain_output, record_level, use_utf8_output
 
-BASE = {"ts": "2026-09-29T10:11:12.345-05:00", "level": "INFO", "watch": "psg", "poll_id": "abc123"}
+BASE = {"ts": f"{date.today()}T10:11:12.345-05:00", "level": "INFO", "watch": "psg", "poll_id": "abc123"}
+
+
+def test_historical_and_missing_timestamps():
+    record = {"event": "watch.poked", "watch": "psg"}
+    old = {**record, "ts": "2001-02-03T23:59:59.123-05:00"}
+    assert format_record(old) == "2001-02-03 23:59:59 psg poked: polling now"
+    assert format_record(record) == format_record({**record, "ts": "bad"}) == "psg poked: polling now"
 
 
 def test_plain_output_detection(monkeypatch):
@@ -123,7 +131,7 @@ def test_failed_statuses_are_defined_once():
 
 
 def test_lifecycle_events_are_readable():
-    service = {"ts": "2026-09-29T10:11:12.345-05:00", "level": "INFO"}
+    service = {"ts": f"{date.today()}T10:11:12.345-05:00", "level": "INFO"}
     watch = {**service, "watch": "psg"}
 
     def fmt(record, level=1):
@@ -164,13 +172,13 @@ def test_lifecycle_events_are_readable():
 
 
 def test_service_error_is_readable():
-    record = {"ts": "2026-09-29T10:11:12.345-05:00", "level": "ERROR", "event": "service.error",
+    record = {"ts": f"{date.today()}T10:11:12.345-05:00", "level": "ERROR", "event": "service.error",
               "error": "OSError: disk full", "traceback": "Traceback"}
     assert format_record(record) == "10:11:12 service error: OSError: disk full"
 
 
 def test_cli_error_is_readable():
-    record = {"ts": "2026-09-29T10:11:12.345-05:00", "level": "CRITICAL", "event": "cli.error", "error": "x: y"}
+    record = {"ts": f"{date.today()}T10:11:12.345-05:00", "level": "CRITICAL", "event": "cli.error", "error": "x: y"}
     assert format_record(record) == "10:11:12 command failed: x: y"
 
 

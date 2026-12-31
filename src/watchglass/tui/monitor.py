@@ -9,6 +9,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -16,9 +17,9 @@ from typing import Any
 from watchglass import transfer
 from watchglass.config import ConfigError, Discovery, discover_watches, load_global_config
 from watchglass.durations import format_duration
-from watchglass.logquery import LogFilter, follow_log, select_records
+from watchglass.logquery import follow_log
 from watchglass.offline import epoch as _epoch
-from watchglass.output import NORMAL, format_record, record_level, sanitize
+from watchglass.output import NORMAL, QUIET, VERBOSE, format_record, record_level, sanitize
 from watchglass.paths import Paths
 from watchglass.statusview import collect_status, failure_kind, read_status, service_running, watch_state
 
@@ -82,9 +83,33 @@ class Status:
     follower_error: str | None
 
 
+def _configured(discovery: Discovery) -> set[str]:
+    return {name for name, directory in discovery.watches.items() if (directory / "config.toml").exists()}
+
+
 def _first_line(text: Any) -> str:
     lines = [line.strip() for line in str(text).splitlines() if line.strip()]
     return lines[0] if lines else "?"
+
+
+class _History:
+    """Each pane has its own capacity at every verbosity, with shared record objects."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.views: list[deque[dict[str, Any]]] = [deque(maxlen=limit) for _ in range(VERBOSE + 1)]
+
+    def append(self, record: dict[str, Any], level: int) -> None:
+        for view in self.views[level:]:
+            view.append(record)
+
+    def prepend(self, record: dict[str, Any], level: int, limit: int) -> None:
+        for view in self.views[level:]:
+            if len(view) < min(limit, self.limit):
+                view.appendleft(record)
+
+    def full(self, limit: int) -> bool:
+        return all(len(self.views[level]) >= min(limit, self.limit) for level in (QUIET, NORMAL))
 
 
 class Monitor:
@@ -104,16 +129,18 @@ class Monitor:
         self._backfill = backfill
         self._per_watch = per_watch
         self._lock = threading.Lock()
-        self._by_watch: dict[str, deque[dict[str, Any]]] = {}
-        self._all: deque[dict[str, Any]] = deque(maxlen=history)
+        self._by_watch: dict[str, _History] = {}
+        self._all = _History(history)
         self._open: dict[str, InFlight] = {}
         self._version = 0
         self._stop = threading.Event()
+        self.backfilled = threading.Event()
         self._thread: threading.Thread | None = None
         self._status: dict[str, Any] | None = None
         self._running = False
         self._service_identity: tuple[Any, ...] | None = None
         self._discovery: Discovery | None = None
+        self._configured: set[str] = set()
         self._discovery_at = 0.0
         self._discovery_error: str | None = None
         self._follower_error: str | None = None
@@ -123,9 +150,7 @@ class Monitor:
     # -- lifecycle -----------------------------------------------------------
 
     def start(self) -> None:
-        """Read the tail of the log once, then follow it in one daemon thread."""
-        for record in select_records(self.paths.log_file, LogFilter(), self._backfill):
-            self._ingest(record)
+        """Backfill and follow the log off the UI thread."""
         self._thread = threading.Thread(target=self._follow, name="watchglass-tui-log", daemon=True)
         self._thread.start()
 
@@ -137,29 +162,76 @@ class Monitor:
 
     def _follow(self) -> None:
         try:
-            follow_log(self.paths.log_file, self._ingest, stop=self._stop.is_set, interval=FOLLOW_INTERVAL)
+            follow_log(self.paths.log_file, self._ingest, stop=self._stop.is_set, interval=FOLLOW_INTERVAL,
+                       backfill=self._load_history)
         except Exception as exc:  # the pane stops updating; the banner says why instead of the thread dying mute
             with self._lock:
                 self._follower_error = f"{type(exc).__name__}: {exc}"
+        finally:
+            self.backfilled.set()
+
+    def _load_history(self, records: Iterator[dict[str, Any]]) -> None:
+        if not self._backfill:
+            self.backfilled.set()
+            return
+        try:
+            config = load_global_config(self.config_path, self.paths)
+            pending = _configured(discover_watches(config))
+        except ConfigError:
+            pending = set()
+        # Only the recent tail is needed to reconstruct open polls and their completed hooks.
+        tail = []
+        for record in records:
+            level = record_level(record)
+            watch = record.get("watch")
+            if len(tail) < self._backfill:
+                tail.append(record)
+            elif level == VERBOSE:
+                continue
+            with self._lock:
+                self._all.prepend(record, level, self._backfill)
+                if isinstance(watch, str):
+                    bucket = self._bucket(watch)
+                    bucket.prepend(record, level, self._backfill)
+                    if bucket.full(self._backfill):
+                        pending.discard(watch)
+                self._version += 1
+            if not pending and self._all.full(self._backfill):
+                break
+        with self._lock:
+            for record in reversed(tail):
+                self._track_poll(record)
+        self.backfilled.set()
+
+    def _bucket(self, watch: str) -> _History:
+        if watch not in self._by_watch:
+            self._by_watch[watch] = _History(self._per_watch)
+        return self._by_watch[watch]
 
     def _ingest(self, record: dict[str, Any]) -> None:
+        level = record_level(record)
+        watch = record.get("watch")
+        with self._lock:
+            self._version += 1
+            self._all.append(record, level)
+            if isinstance(watch, str):
+                self._bucket(watch).append(record, level)
+            self._track_poll(record)
+
+    def _track_poll(self, record: dict[str, Any]) -> None:
         watch = record.get("watch")
         event = record.get("event")
         poll_id = str(record.get("poll_id") or "")
-        with self._lock:
-            self._version += 1
-            self._all.append(record)
-            if not isinstance(watch, str):
-                return
-            self._by_watch.setdefault(watch, deque(maxlen=self._per_watch)).append(record)
-            if event == "poll.start":
-                self._open[watch] = InFlight(poll_id=poll_id, started=_epoch(record.get("ts")) or time.time())
-            elif event == "poll.end":
-                current = self._open.get(watch)
-                if current is not None and current.poll_id == poll_id:
-                    del self._open[watch]
-            elif event == "watch.removed":
-                self._open.pop(watch, None)
+        if not isinstance(watch, str):
+            return
+        if event == "poll.start":
+            self._open[watch] = InFlight(poll_id=poll_id, started=_epoch(record.get("ts")) or time.time())
+        elif event == "poll.end":
+            current = self._open.get(watch)
+            if current is not None and current.poll_id == poll_id:
+                del self._open[watch]
+        elif event == "watch.removed":
+            self._open.pop(watch, None)
 
     # -- status --------------------------------------------------------------
 
@@ -185,6 +257,7 @@ class Monitor:
             self._discovery_error = "\n".join(str(problem) for problem in exc.problems)
             return
         self._discovery = discover_watches(config)
+        self._configured = _configured(self._discovery)
         self._discovery_error = None
 
     def status(self) -> Status:
@@ -204,6 +277,8 @@ class Monitor:
         entries, invalid = document["watches"], document["invalid_watches"]
         dirs = discovery.watches
         covered = set(dirs) | set(entries) | set(invalid) | set(saved_watches)
+        # Hide unrelated directories while retaining previously running watches with a lost config.
+        covered.difference_update(set(dirs) - self._configured - set(saved_watches))
         watches = [self._row(name, entries.get(name), saved_watches.get(name), invalid.get(name), dirs.get(name),
                              stale=stale, running=running)
                    for name in sorted(covered)]
@@ -307,7 +382,8 @@ class Monitor:
     def hooks_done(self, watch: str, poll_id: str) -> list[str]:
         """The hooks of an in-flight poll that have already finished, in log order."""
         with self._lock:
-            records = list(self._by_watch.get(watch, ()))
+            bucket = self._by_watch.get(watch)
+            records = list(bucket.views[VERBOSE]) if bucket else []
         return [str(record.get("hook")) for record in records
                 if record.get("event") == "hook.end" and str(record.get("poll_id") or "") == poll_id]
 
@@ -337,8 +413,9 @@ class Monitor:
     def records(self, watch: str | None = None, *, level: int = NORMAL) -> list[str]:
         """The recent records worth showing at `level`, oldest first: one watch's, or every watch's."""
         with self._lock:
-            chosen = list(self._by_watch.get(watch, ())) if watch is not None else list(self._all)
-        return [format_record(record, level=level) for record in chosen if record_level(record) <= level]
+            bucket = self._by_watch.get(watch) if watch is not None else self._all
+            chosen = list(bucket.views[level]) if bucket else []
+        return [format_record(record, level=level) for record in chosen]
 
     def version(self) -> int:
         """Bumped on every record that arrives; the App redraws only when it changes."""

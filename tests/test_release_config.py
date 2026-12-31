@@ -22,9 +22,9 @@ def test_runtime_dependencies_are_capped_below_the_next_major():
 
 
 def test_supported_pythons_are_bounded_and_the_matrix_matches():
-    assert PYPROJECT["project"]["requires-python"] == ">=3.12,<3.15"
+    assert PYPROJECT["project"]["requires-python"] == ">=3.12,<3.16"
     classifiers = "\n".join(PYPROJECT["project"]["classifiers"])
-    for version in ("3.12", "3.13", "3.14"):
+    for version in ("3.12", "3.13", "3.14", "3.15"):
         assert f"Programming Language :: Python :: {version}" in classifiers
         assert f'"{version}"' in CI.split("python:")[1].split("]")[0]
 

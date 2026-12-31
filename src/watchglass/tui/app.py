@@ -88,7 +88,7 @@ class WatchglassApp(App[None]):
         self.header = ""  # the pane header line (tests read this)
         self.selected: str | None = None
         self.table_columns: tuple[str, ...] = ()
-        self.show_all = False
+        self.show_all = True
         self.level = NORMAL
         self.paused = False
         self.pending = 0

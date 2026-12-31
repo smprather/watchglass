@@ -27,6 +27,42 @@ def test_rotated_files_are_read_oldest_first(tmp_path):
     assert [r["n"] for r in read_records(current)] == [1, 2, 3]
 
 
+def test_reverse_backfill_and_follow_share_a_boundary_even_during_rotation(tmp_path):
+    path = tmp_path / "log"
+    write_lines(tmp_path / "log.1", [{"n": 1}])
+    write_lines(path, [{"n": 2, "text": "x" * 100_000}, {"n": 3}])
+    seen = []
+
+    def load(records):
+        seen.append(next(records)["n"])
+        write_lines(path, [{"n": 4}])
+        (tmp_path / "log.1").rename(tmp_path / "log.2")
+        path.rename(tmp_path / "log.1")
+        write_lines(path, [{"n": 5}])
+        seen.extend(r["n"] for r in records)
+
+    deadline = time.monotonic() + 3
+    follow_log(path, lambda record: seen.append(record["n"]), backfill=load,
+               stop=lambda: len(seen) >= 5 or time.monotonic() > deadline, interval=0.01)
+    assert seen == [3, 2, 1, 4, 5]
+
+
+def test_an_incomplete_line_at_start_is_completed_by_the_follower(tmp_path):
+    path = tmp_path / "log"
+    path.write_bytes(b'{"n": 1}\n{"n":')
+    seen = []
+
+    def load(records):
+        seen.extend(r["n"] for r in records)
+        with path.open("ab") as out:
+            out.write(b" 2}\n")
+
+    deadline = time.monotonic() + 3
+    follow_log(path, lambda record: seen.append(record["n"]), backfill=load,
+               stop=lambda: len(seen) >= 2 or time.monotonic() > deadline, interval=0.01)
+    assert seen == [1, 2]
+
+
 def test_parse_when():
     now = datetime(2026, 9, 30, 12, 0, tzinfo=timezone.utc)
     assert parse_when("1h", now) == now - timedelta(hours=1)

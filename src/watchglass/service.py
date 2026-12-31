@@ -99,6 +99,7 @@ class Service:
             global_config=self.global_config,
             sink=self._sink,
             pid=os.getpid(),
+            compact_idle=True,
         )
         self._started = self._clock()
         self._sink(

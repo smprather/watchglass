@@ -27,11 +27,22 @@ PSG_WATCH = '''
 
 @pytest.fixture
 def engine_for(xdg):
-    def make(records):
+    def make(records, **options):
         global_config = load_global_config(xdg.config_file, xdg)
-        return PollEngine(runner=Runner(), paths=xdg, global_config=global_config, sink=records.append, pid=os.getpid())
+        return PollEngine(runner=Runner(), paths=xdg, global_config=global_config, sink=records.append, pid=os.getpid(), **options)
 
     return make
+
+
+def test_compact_service_polls_preserve_falling_edges(make_watch, engine_for):
+    watch = load_watch_config(make_watch("idle", files={"watch.py": "def check(ctx): return False"}))
+    records = []
+    engine = engine_for(records, compact_idle=True)
+    engine.poll(watch, WatchState(True))
+    assert [r["event"] for r in records] == ["poll.start", "hook.end", "check.outcome", "poll.end"]
+    records.clear()
+    engine.poll(watch, WatchState(False))
+    assert [r["event"] for r in records] == ["poll.start", "poll.end"]
 
 
 def test_parse_fakes():

@@ -71,6 +71,7 @@ def write_records(paths, *records):
 def loaded(paths, **kwargs):
     monitor = Monitor(paths, paths.config_file, **kwargs)
     monitor.start()
+    assert monitor.backfilled.wait(3)
     monitor.stop()
     return monitor
 
@@ -168,6 +169,9 @@ def test_selecting_a_watch_shows_only_its_records_then_all(xdg, make_watch):
     monitor = loaded(xdg)
 
     async def check(app, pilot):
+        assert app.show_all and len(app.pane_lines) == 2
+        await pilot.press("a")
+        await pilot.pause()
         assert len(app.pane_lines) == 1 and "a.py:on_true" in app.pane_lines[0]
         await pilot.press("j")
         await pilot.pause()
@@ -310,6 +314,8 @@ def test_an_in_flight_poll_is_named_in_the_pane_header(xdg, make_watch):
 
     async def check(app, pilot):
         assert cell(app, 0, "STATE") == "polling"
+        await pilot.press("a")
+        await pilot.pause()
         assert "p9 running" in app.header
         assert "1 hook done (on_check)" in app.header
 
@@ -332,6 +338,8 @@ def test_the_service_view_of_an_in_flight_hook_is_shown(xdg, make_watch):
     async def check(app, pilot):
         assert cell(app, 0, "STATE") == "transferring"
         assert cell(app, 0, "NOTE") == "big.bin"
+        await pilot.press("a")
+        await pilot.pause()
         assert "recipe pull:on_true running 1m30s" in app.header
         assert "pulling big.bin 75%" in app.header
         assert "/stage/.big.bin.part" in app.header  # where the bytes accumulate (issue 31)
@@ -482,6 +490,8 @@ def test_hostile_text_in_a_watch_dir_and_a_problem_is_shown_literally(xdg, make_
         hostile = replace(app.monitor.status(), problems=["[/] not markup \x1b[31mred"])
         app.monitor.status = lambda: hostile  # the app's only source for the banner
         app.update_status()  # must not raise MarkupError
+        await pilot.press("a")
+        await pilot.pause()
         assert "[red]x[/]" in app.header  # shown, not interpreted
         assert "\x1b" not in app.header and "\x1b" not in app.banner
         assert "[/] not markup" in app.banner
@@ -511,6 +521,8 @@ def test_another_watch_s_record_does_not_redraw_the_selected_one(xdg, make_watch
 
     async def check(app, pilot):
         assert app.selected == "a"
+        await pilot.press("a")
+        await pilot.pause()
         before = pane_widget_lines(app)
         monitor._ingest(make_record("hook.end", watch="b", poll_id="pb2", hook="on_true", status="ok",
                                     duration=1.0, target="b.py:on_true"))

@@ -34,7 +34,11 @@ up only if an existing field changes meaning, so a consumer can rely on the ones
   destination password is typed at a pseudo-console (`password_mode = "conpty"`), so `pushing NAME 41% …` and the
   rate/ETA work for both directions there. Without a console scp prints no meter, and the line says `pushing NAME
   (size)` with the elapsed time from the pane header.
-- **The pane**: the selected watch's recent records, oldest first — the same lines `watchglass logs` prints.
+- **The pane**: recent records for all watches by default, oldest first — the same lines `watchglass logs` prints.
+  Press `a` to focus on the selected watch. The monitor loads history from the current and rotated logs
+  in the background, keeping separate limits for each watch and verbosity. Directories without
+  `config.toml` are hidden unless the service previously tracked them. Use `watchglass validate` to diagnose
+  missing configs.
   While a hook is running the pane header names it and how long it has been going: `recipe pull:on_true running
   1m30s · pulling psg-export.gz 74% (2.6 GiB/3.7 GiB), 2.1 MiB/s, 8m left · /srv/staging/.psg-export.gz.part`.
   A transfer says how far it has got (from the partial file's size, or scp's console meter for a conpty push),
@@ -64,7 +68,7 @@ A record that watchglass does not recognise yet stays visible at verbose rather 
 | --- | --- |
 | `q`, `Ctrl-C` | quit |
 | `↑`/`↓`, `j`/`k` | select a watch |
-| `a` | every watch's records instead of the selected one's |
+| `a` | toggle between all watches and the selected watch |
 | `v` | cycle the pane's verbosity: quiet → normal → verbose |
 | `space` | pause the pane (records keep arriving; the header counts them) |
 | `p` | ask the service to poll the selected watch from its host and runtime directory |

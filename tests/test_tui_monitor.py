@@ -71,6 +71,7 @@ def loaded(paths, **kwargs):
     """A Monitor with the log's tail already ingested (start + stop: no follower thread left running)."""
     monitor = Monitor(paths, paths.config_file, **kwargs)
     monitor.start()
+    assert monitor.backfilled.wait(3)
     monitor.stop()
     return monitor
 
@@ -314,6 +315,47 @@ def test_in_flight_is_cleared_when_the_service_stops_or_the_pid_changes(xdg, mak
 # --- records ----------------------------------------------------------------
 
 
+def test_idle_polls_cannot_evict_headlines_or_failures(xdg):
+    write_records(xdg, make_record("watch.offline", watch="a"),
+                  make_record("plugin.event", watch="a", message="arrived"))
+    xdg.log_file.rename(xdg.log_file.with_suffix(".jsonl.1"))
+    write_records(xdg, *[make_record("poll.end", watch="a") for _ in range(10)])
+    monitor = loaded(xdg, backfill=2, history=2, per_watch=2)
+    for watch in (None, "a"):
+        assert len(monitor.records(watch, level=0)) == 1
+        assert "arrived" in monitor.records(watch)[-1]
+    for _ in range(10):
+        monitor._ingest(make_record("poll.end", watch="a"))
+    for watch in (None, "a"):
+        assert len(monitor.records(watch, level=0)) == 1
+        assert "arrived" in monitor.records(watch)[-1]
+        assert len(monitor.records(watch, level=2)) == 2
+
+
+def test_backfill_stops_when_each_watch_has_history(xdg, make_watch):
+    make_watch("a")
+    make_watch("b")
+    monitor = Monitor(xdg, xdg.config_file, backfill=1)
+
+    def newest_first():
+        yield make_record("watch.online", watch="a")
+        yield make_record("watch.online", watch="b")
+        raise AssertionError("read beyond the last quota")
+
+    monitor._load_history(newest_first())
+    assert len(monitor.records("b")) == 1
+    assert " a " in monitor.records()[0]
+
+
+def test_monitor_omits_unconfigured_directories_only(xdg, make_watch):
+    make_watch("real", config="broken = [")
+    (xdg.default_watches_dir / "artifacts").mkdir()
+    publish(xdg, status_document(invalid={"artifacts": "missing config.toml", "real": "invalid syntax"}))
+    with running(xdg):
+        status = Monitor(xdg, xdg.config_file).status()
+    assert [(row.name, row.state) for row in status.watches] == [("real", "invalid")]
+
+
 def test_backfill_buckets_by_watch_and_respects_the_bounds(xdg):
     records = [make_record("hook.end", watch="a", poll_id=f"p{i}") for i in range(4)]
     records.append(make_record("hook.end", watch="b", poll_id="pb"))
@@ -321,6 +363,7 @@ def test_backfill_buckets_by_watch_and_respects_the_bounds(xdg):
     write_records(xdg, *records)
     monitor = Monitor(xdg, xdg.config_file, backfill=200, per_watch=2, history=3)
     monitor.start()
+    assert monitor.backfilled.wait(3)
     monitor.stop()
     assert len(monitor.records()) == 3  # the overall bound
     assert len(monitor.records("a")) == 2  # the per-watch bound
@@ -332,6 +375,7 @@ def test_backfill_reads_only_the_last_records(xdg):
     write_records(xdg, *[make_record("hook.end", watch="a", poll_id=f"p{i}") for i in range(10)])
     monitor = Monitor(xdg, xdg.config_file, backfill=3)
     monitor.start()
+    assert monitor.backfilled.wait(3)
     monitor.stop()
     assert len(monitor.records()) == 3
 
@@ -341,6 +385,7 @@ def test_verbose_records_show_captured_output(xdg):
                                   target="watch.py:on_true", stdout="the whole output\n"))
     monitor = Monitor(xdg, xdg.config_file)
     monitor.start()
+    assert monitor.backfilled.wait(3)
     monitor.stop()
     assert "the whole output" not in "\n".join(monitor.records())
     assert "the whole output" in "\n".join(monitor.records(level=2))
@@ -368,6 +413,7 @@ def test_the_version_changes_only_when_a_record_arrives(xdg):
     write_records(xdg, make_record("hook.end", watch="a", poll_id="p1"))
     monitor = Monitor(xdg, xdg.config_file)
     monitor.start()
+    assert monitor.backfilled.wait(3)
     monitor.stop()
     version = monitor.version()
     assert version == 1

@@ -96,12 +96,14 @@ def _edge(state: WatchState) -> str | None:
 
 
 class PollEngine:
-    def __init__(self, *, runner: Runner, paths: Paths, global_config: GlobalConfig, sink: Sink, pid: int) -> None:
+    def __init__(self, *, runner: Runner, paths: Paths, global_config: GlobalConfig, sink: Sink, pid: int,
+                 compact_idle: bool = False) -> None:
         self._runner = runner
         self._paths = paths
         self._global = global_config
         self._sink = sink
         self._pid = pid
+        self._compact_idle = compact_idle
 
     def set_global_config(self, global_config: GlobalConfig) -> None:
         """Use a reloaded global config from the next hook call on."""
@@ -136,32 +138,41 @@ class PollEngine:
         failed_hook: HookResult | None = None
         if problem is None and fake is None and CHECK not in hooks:
             problem = NO_CHECK
+        check_result = None
         if problem is not None:
             outcome, reason, payload = Outcome.ERROR, problem, None
         elif fake is not None:
             outcome, reason, payload = fake.outcome, "faked with --fake", fake.payload
         else:
             result = self._run(watch, CHECK, poll_id, state.condition, None, watch.check_timeout, events, on_hook)
+            check_result = result
             outcome, reason, payload = result.outcome(), result.reason, result.payload
             if result.status in FAILED_STATUSES:
                 failed_hook = result
         plan = plan_poll(state, outcome, hooks)
         answered = outcome in (Outcome.TRUE, Outcome.FALSE, Outcome.UNKNOWN)
-        self._sink(
-            make_record(
-                "check.outcome",
-                level="INFO" if answered else "ERROR",
-                **tag,
-                outcome=outcome.value,
-                reason=reason,
-                payload=payload,
-                condition_before=state.condition,
-                condition_after=plan.state.condition,
-                pending_edge=_edge(plan.state),
-                actions=list(plan.actions),
-                faked=faked,
+        # Keep both poll boundaries for live monitoring. Idle service checks would otherwise
+        # rotate away failures and condition edges with two redundant records on every poll.
+        idle = (self._compact_idle and outcome is Outcome.FALSE and not state.condition
+                and not plan.actions and not events and not (trial or dry_run or faked))
+        if not idle:
+            if check_result is not None:
+                self._hook_end(watch, poll_id, check_result)
+            self._sink(
+                make_record(
+                    "check.outcome",
+                    level="INFO" if answered else "ERROR",
+                    **tag,
+                    outcome=outcome.value,
+                    reason=reason,
+                    payload=payload,
+                    condition_before=state.condition,
+                    condition_after=plan.state.condition,
+                    pending_edge=_edge(plan.state),
+                    actions=list(plan.actions),
+                    faked=faked,
+                )
             )
-        )
         results: list[HookResult] = []
         rejection: str | None = None
         permanent_failure: str | None = None
@@ -284,6 +295,10 @@ class PollEngine:
                 on_hook(None)  # nothing of this watch is running for the moment
         for message in result.messages:
             self._emit_message(tag, message)
+        if hook != CHECK:
+            self._hook_end(watch, poll_id, result)
+        return result
+
+    def _hook_end(self, watch: WatchConfig, poll_id: str, result: HookResult) -> None:
         level = "ERROR" if result.status in FAILED_STATUSES else "INFO"
         self._sink(make_record("hook.end", level=level, watch=watch.name, poll_id=poll_id, **result.to_record()))
-        return result
