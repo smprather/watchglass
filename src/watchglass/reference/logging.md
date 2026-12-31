@@ -6,6 +6,10 @@ Everything watchglass does is written to `$XDG_STATE_HOME/watchglass/logs/watchg
 
 Every record has `ts` (local time, RFC 3339 with offset), `level` (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`), `event` and `pid`, and, where they apply, `watch`, `poll_id` and `hook`. All records of one poll share its `poll_id`.
 
+For routine service polls where the condition stays false and there are no actions or observer events,
+the log keeps `poll.start` and `poll.end` and skips the check's `hook.end` and `check.outcome`.
+Manual polls retain the full sequence. Human-readable logs show the date for records from other days.
+
 ## Events
 
 | Event | Fields |

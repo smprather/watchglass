@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from watchglass import platform
 from watchglass.durations import DurationError, parse_duration
@@ -50,6 +50,51 @@ def read_records(path: Path) -> Iterator[dict[str, Any]]:
                 record = _parse_line(line)
                 if record is not None:
                     yield record
+
+
+def _reverse_lines(handle: BinaryIO, end: int) -> Iterator[bytes]:
+    """Read up to a fixed boundary, newest line first, even for lines spanning blocks."""
+    pending = b""
+    while end:
+        size = min(end, 64 * 1024)
+        end -= size
+        handle.seek(end)
+        pending, *lines = (handle.read(size) + pending).split(b"\n")
+        yield from reversed(lines)
+    if pending:
+        yield pending
+
+
+def _reverse_records(handle: BinaryIO, stop: Callable[[], bool]) -> Iterator[dict[str, Any]]:
+    for line in _reverse_lines(handle, handle.tell()):
+        if stop():
+            return
+        if line and (record := _parse_line(line)) is not None:
+            yield record
+
+
+def _recent_records(path: Path, current: BinaryIO | None, stop: Callable[[], bool]) -> Iterator[dict[str, Any]]:
+    """Walk the follower's snapshot backwards. Skip already opened files if the log rotates."""
+    seen = set()
+    if current is not None:
+        seen.add(os.fstat(current.fileno()).st_ino)
+        yield from _reverse_records(current, stop)
+    for file in reversed(log_files(path)):
+        if stop():
+            return
+        if file == path:
+            continue
+        try:
+            handle = platform.open_shared(file)
+        except FileNotFoundError:
+            continue
+        with handle:
+            inode = os.fstat(handle.fileno()).st_ino
+            if inode in seen:
+                continue
+            seen.add(inode)
+            handle.seek(0, os.SEEK_END)
+            yield from _reverse_records(handle, stop)
 
 
 def parse_when(text: str, now: datetime | None = None) -> datetime:
@@ -133,11 +178,13 @@ def follow_log(
     stop: Callable[[], bool],
     interval: float = 0.5,
     start: int | None = None,
+    backfill: Callable[[Iterator[dict[str, Any]]], None] | None = None,
 ) -> None:
     """Emit records appended to the log after this starts, across rotations, until stop() is true.
 
     `start` is the byte offset to begin at (the caller's backfill ended there, so nothing written between the
     backfill and this call is lost); None means "the end of the file now".
+    An optional backfill callback consumes records newest first from that same boundary.
     """
 
     def open_current() -> tuple[Any, int | None]:
@@ -155,6 +202,18 @@ def follow_log(
             handle.seek(start)  # where the caller's backfill stopped
     buffer = b""
     try:
+        if backfill is not None:
+            # Resume on this same handle, even if a writer rotates it during the scan.
+            offset = handle.tell() if handle is not None else 0
+            if offset:
+                # A writer may be partway through a JSON line. Leave that fragment for the live reader.
+                last = next(_reverse_lines(handle, offset), b"")
+                if last and _parse_line(last) is None:
+                    offset -= len(last)
+                handle.seek(offset)
+            backfill(_recent_records(path, handle, stop))
+            if handle is not None:
+                handle.seek(offset)
         while not stop():
             if handle is None:
                 handle, inode = open_current()

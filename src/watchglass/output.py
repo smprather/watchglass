@@ -8,6 +8,7 @@ import re
 import sys
 import textwrap
 from collections.abc import Callable
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, NoReturn, TextIO
 
@@ -408,7 +409,15 @@ def format_record(record: dict[str, Any], *, level: int = NORMAL) -> str:
 
     `level` selects how much detail to include; filtering records by `record_level` is the caller's job.
     """
-    time_part = str(record.get("ts", ""))[11:19]
+    time_part = ""
+    try:
+        stamp = datetime.fromisoformat(str(record.get("ts", "")))
+    except ValueError:
+        pass
+    else:
+        time_part = stamp.strftime("%H:%M:%S")
+        if stamp.date() != date.today():
+            time_part = f"{stamp.date()} {time_part}"
     prefix = f"{time_part} {record.get('watch', '')}".strip()
     formatter = _FORMATTERS.get(str(record.get("event")))
     body = formatter(record, level) if formatter else _generic(record)
